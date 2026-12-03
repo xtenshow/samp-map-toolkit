@@ -1,0 +1,58 @@
+name: Build SA-MP Recorder (Win32)
+on:
+  push:
+    branches: [samp-recorder-build]
+    paths:
+      - 'recorder/**'
+      - '.github/workflows/build-recorder.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: samp-recorder-win32
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Compile in-game ASI and package
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Configure x86 MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+
+      - name: Configure CMake (Win32)
+        run: cmake -S recorder -B recorder/build -A Win32 -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build ASI
+        run: cmake --build recorder/build --config Release --parallel 2
+
+      - name: Assemble install package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $plugin = Get-ChildItem -Path 'recorder/build' -Filter 'SA-MP-Recorder.asi' -Recurse | Select-Object -First 1
+          if (-not $plugin) { throw 'SA-MP-Recorder.asi was not produced.' }
+          New-Item -ItemType Directory -Path 'recorder/package/moonloader' -Force | Out-Null
+          Copy-Item -LiteralPath $plugin.FullName -Destination 'recorder/package/SA-MP-Recorder.asi' -Force
+          Copy-Item -LiteralPath 'recorder/SA-MP-Recorder.lua' -Destination 'recorder/package/moonloader/SA-MP-Recorder.lua' -Force
+          Copy-Item -LiteralPath 'recorder/README_FA.md' -Destination 'recorder/package/README_FA.md' -Force
+          Copy-Item -LiteralPath 'recorder/LICENSE' -Destination 'recorder/package/MinHook-LICENSE.txt' -Force
+          New-Item -ItemType Directory -Path 'recorder/dist' -Force | Out-Null
+          Compress-Archive -Path 'recorder/package/*' -DestinationPath 'recorder/dist/SA-MP-Recorder-TestBuild-Win32.zip' -Force
+          Get-ChildItem -Path 'recorder/package' -Recurse | Format-Table FullName, Length
+
+      - name: Upload installable package
+        uses: actions/upload-artifact@v4
+        with:
+          name: SA-MP-Recorder-TestBuild-Win32
+          path: recorder/dist/SA-MP-Recorder-TestBuild-Win32.zip
+          if-no-files-found: error
+          retention-days: 30
