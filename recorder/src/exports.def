@@ -1,0 +1,11 @@
+EXPORTS
+    Recorder_Start=_Recorder_Start
+    Recorder_Stop=_Recorder_Stop
+    Recorder_Pause=_Recorder_Pause
+    Recorder_IsReady=_Recorder_IsReady
+    Recorder_IsRecording=_Recorder_IsRecording
+    Recorder_IsPaused=_Recorder_IsPaused
+    Recorder_GetDropped=_Recorder_GetDropped
+    Recorder_GetWritten=_Recorder_GetWritten
+    Recorder_GetElapsedMs=_Recorder_GetElapsedMs
+    Recorder_GetLastError=_Recorder_GetLastError
