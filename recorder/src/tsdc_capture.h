@@ -1,5 +1,12 @@
 #pragma once
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
 // TSDC: Temporal-Spatial Deferred Capture for Direct3D 9.
 // D3D9 calls are made only by the thread that calls OnPresent().
 // The copy worker touches only locked system-memory bytes and never calls D3D9.
