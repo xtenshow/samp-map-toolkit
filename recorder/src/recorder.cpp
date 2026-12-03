@@ -13,6 +13,7 @@
 #include <ksmedia.h>
 #include <wrl/client.h>
 #include <MinHook.h>
+#include "tsdc_capture.h"
 
 #include <algorithm>
 #include <atomic>
@@ -101,6 +102,13 @@ static std::wstring g_outputPath;
 static IDirect3DSurface9* g_renderSurface = nullptr;
 static IDirect3DSurface9* g_systemSurface = nullptr;
 static IDirect3DDevice9* g_surfaceDevice = nullptr;
+static tsdc::Capture g_tsdcCapture;
+static std::atomic<bool> g_tsdcActive{false};
+static std::atomic<bool> g_tsdcAttempted{false};
+static std::atomic<bool> g_stopRequested{false};
+static std::atomic<UINT> g_tsdcDroppedFinal{0};
+static std::atomic<UINT> g_tsdcLastMaxPresentUs{0};
+static std::atomic<UINT> g_tsdcLastReadbackAvgUs{0};
 static std::vector<BYTE> g_lastFrame;
 static HRESULT (WINAPI* g_originalPresent)(IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*) = nullptr;
 static HRESULT (WINAPI* g_originalReset)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*) = nullptr;
@@ -166,6 +174,35 @@ static bool PushVideo(Packet&& packet) {
     g_queueCv.notify_one();
     return true;
 }
+static bool __stdcall SubmitTSDCFrame(void*, const std::uint8_t* bgra,
+                                         std::size_t bytes, UINT width, UINT height,
+                                         std::int64_t pts100ns) {
+    if (!bgra || width != g_cfg.width || height != g_cfg.height ||
+        bytes != static_cast<std::size_t>(width) * height * 4u ||
+        pts100ns < 0 || !g_recording.load()) {
+        return false;
+    }
+
+    try {
+        std::lock_guard<std::mutex> lock(g_queueMutex);
+        if (!g_recording.load() || g_videoQueue.size() >= 3)
+            return false;
+
+        Packet packet{};
+        packet.kind = PacketKind::Video;
+        packet.time = pts100ns;
+        packet.duration = HNS_PER_SECOND / g_cfg.fps;
+        packet.bytes.assign(bgra, bgra + bytes);
+        g_videoQueue.emplace_back(std::move(packet));
+        ++g_videoQueued;
+        ++g_writtenFrames;
+        g_queueCv.notify_one();
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 static bool PushAudio(Packet&& packet) {
     std::unique_lock<std::mutex> lock(g_queueMutex);
     g_queueCv.wait_for(lock, std::chrono::milliseconds(40), [] {
@@ -212,13 +249,89 @@ static void CaptureFrame(IDirect3DDevice9* device) {
     g_systemSurface->UnlockRect();
     if (PushVideo(std::move(packet))) ++g_writtenFrames;
 }
+static UINT TicksToMicroseconds(std::uint64_t ticks) {
+    const LONGLONG frequency = g_qpcFrequency.QuadPart;
+    if (frequency <= 0) return 0;
+    const long double value = static_cast<long double>(ticks) * 1000000.0L /
+                              static_cast<long double>(frequency);
+    return static_cast<UINT>(std::min<long double>(value, 4294967295.0L));
+}
+
+static void ShutdownCaptureOnGameThread() {
+    if (g_tsdcActive.exchange(false)) {
+        const tsdc::Stats stats = g_tsdcCapture.GetStats();
+        g_tsdcDroppedFinal.fetch_add(
+            static_cast<UINT>(std::min<std::uint64_t>(stats.framesDropped, 0xFFFFFFFFull)));
+        g_tsdcLastMaxPresentUs.store(TicksToMicroseconds(stats.maxPresentWorkTicks));
+        const std::uint64_t averageTicks = stats.stripesIssued
+            ? stats.readbackCallTicks / stats.stripesIssued : 0;
+        g_tsdcLastReadbackAvgUs.store(TicksToMicroseconds(averageTicks));
+        // Shutdown is deliberately performed only from the D3D9-owning thread.
+        // It drains the CPU-copy worker before releasing any locked surfaces.
+        g_tsdcCapture.Shutdown();
+    }
+    ReleaseCaptureSurfaces();
+    g_tsdcAttempted.store(false);
+}
+
+static void CaptureWithTSDC(IDirect3DDevice9* device) {
+    if (!device || !g_recording.load() || g_paused.load()) return;
+
+    if (!g_tsdcAttempted.exchange(true)) {
+        tsdc::Config captureConfig{};
+        captureConfig.width = g_cfg.width;
+        captureConfig.height = g_cfg.height;
+        captureConfig.fps = g_cfg.fps;
+        captureConfig.stripes = 4;
+        if (g_tsdcCapture.Initialize(device, captureConfig, &SubmitTSDCFrame, nullptr)) {
+            g_tsdcActive.store(true);
+            SetError("");
+        } else {
+            // Keep a compatibility route for devices lacking D3D9 event queries
+            // or the required render-target/readback format support.
+            SetError("TSDC initialization was unavailable; using legacy D3D9 capture fallback");
+        }
+    }
+
+    if (g_tsdcActive.load()) {
+        IDirect3DSurface9* backBuffer = nullptr;
+        if (SUCCEEDED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer))) {
+            const LONGLONG pts = TimelineHns(QpcHns());
+            if (pts >= 0)
+                g_tsdcCapture.OnPresent(backBuffer, pts);
+            backBuffer->Release();
+        }
+    } else {
+        CaptureFrame(device);
+    }
+}
+
+static void FinishStopOnGameThread() {
+    ShutdownCaptureOnGameThread();
+    g_paused.store(false);
+    g_audioStop.store(true);
+    g_recording.store(false);
+    g_stopRequested.store(false);
+    g_queueCv.notify_all();
+}
+
 static HRESULT WINAPI HookPresent(IDirect3DDevice9* device, const RECT* source, const RECT* target,
     HWND window, const RGNDATA* dirty) {
-    CaptureFrame(device);
+    const bool stopRequested = g_stopRequested.load();
+    const bool failedOrStopped = !g_recording.load() &&
+        (g_tsdcActive.load() || g_tsdcAttempted.load() || g_surfaceDevice != nullptr);
+
+    if (stopRequested || failedOrStopped) {
+        FinishStopOnGameThread();
+    } else if (g_recording.load() && !g_paused.load()) {
+        CaptureWithTSDC(device);
+    }
     return g_originalPresent(device, source, target, window, dirty);
 }
+
 static HRESULT WINAPI HookReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* params) {
-    ReleaseCaptureSurfaces();
+    // All D3D9 resources are released on the thread that owns the device.
+    ShutdownCaptureOnGameThread();
     return g_originalReset(device, params);
 }
 static DWORD WINAPI InitializeD3DHook(void*) {
@@ -535,6 +648,8 @@ static void CloseSyncEvents() {
 static void FailedStartCleanup() {
     g_recording = false;
     g_audioStop = true;
+    g_stopRequested = false;
+    g_tsdcAttempted = false;
     if (g_audioGoEvent) SetEvent(g_audioGoEvent);
     if (g_writerGoEvent) SetEvent(g_writerGoEvent);
     g_queueCv.notify_all();
@@ -545,6 +660,14 @@ static void FailedStartCleanup() {
 }
 static bool StartRecorder(const Config& requested) {
     if (g_recording.load()) { SetError("Recorder is already running"); return false; }
+    if (g_tsdcActive.load() || g_stopRequested.load()) {
+        SetError("The previous capture session is still shutting down");
+        return false;
+    }
+    if (g_audioThread.joinable()) g_audioThread.join();
+    if (g_writerThread.joinable()) g_writerThread.join();
+    CloseSyncEvents();
+    g_tsdcAttempted.store(false);
     if (!g_hookReady.load()) { SetError("Direct3D9 capture hook is not ready yet"); return false; }
     g_cfg = requested;
     g_cfg.width = std::max<UINT>(320, std::min<UINT>(1920, g_cfg.width)) & ~1U;
@@ -554,6 +677,11 @@ static bool StartRecorder(const Config& requested) {
     g_droppedFrames = 0;
     g_writtenFrames = 0;
     g_videoQueued = 0;
+    g_tsdcDroppedFinal = 0;
+    g_tsdcLastMaxPresentUs = 0;
+    g_tsdcLastReadbackAvgUs = 0;
+    g_stopRequested = false;
+    g_tsdcAttempted = false;
     g_writerFailed = false;
     g_audioInitOk = false;
     g_writerInitOk = false;
@@ -605,16 +733,10 @@ static bool StartRecorder(const Config& requested) {
     return true;
 }
 static void StopRecorder() {
-    if (!g_recording.exchange(false) && !g_writerThread.joinable() && !g_audioThread.joinable()) return;
-    g_paused = false;
-    g_audioStop = true;
-    if (g_audioGoEvent) SetEvent(g_audioGoEvent);
-    g_queueCv.notify_all();
-    if (g_audioThread.joinable()) g_audioThread.join();
-    g_queueCv.notify_all();
-    if (g_writerThread.joinable()) g_writerThread.join();
-    CloseSyncEvents();
-    ReleaseCaptureSurfaces();
+    if (!g_recording.load()) return;
+    // The D3D9 resources belong to the Present thread. Ask that thread to drain
+    // and destroy TSDC on its next frame; the writer finalizes after the queue drains.
+    g_stopRequested.store(true);
 }
 
 extern "C" __declspec(dllexport) int __cdecl Recorder_Start(int width, int height, int fps, int bitrate, int audio) {
@@ -641,7 +763,31 @@ extern "C" __declspec(dllexport) void __cdecl Recorder_Pause(int pause) {
 extern "C" __declspec(dllexport) int __cdecl Recorder_IsReady() { return g_hookReady.load() ? 1 : 0; }
 extern "C" __declspec(dllexport) int __cdecl Recorder_IsRecording() { return g_recording.load() ? 1 : 0; }
 extern "C" __declspec(dllexport) int __cdecl Recorder_IsPaused() { return g_paused.load() ? 1 : 0; }
-extern "C" __declspec(dllexport) unsigned int __cdecl Recorder_GetDropped() { return g_droppedFrames.load(); }
+extern "C" __declspec(dllexport) unsigned int __cdecl Recorder_GetDropped() {
+    UINT total = g_droppedFrames.load() + g_tsdcDroppedFinal.load();
+    if (g_tsdcActive.load()) {
+        const tsdc::Stats stats = g_tsdcCapture.GetStats();
+        total += static_cast<UINT>(std::min<std::uint64_t>(stats.framesDropped, 0xFFFFFFFFull));
+    }
+    return total;
+}
+extern "C" __declspec(dllexport) int __cdecl Recorder_IsTSDC() {
+    return g_tsdcActive.load() ? 1 : 0;
+}
+extern "C" __declspec(dllexport) unsigned int __cdecl Recorder_GetTSDCMaxPresentUs() {
+    if (g_tsdcActive.load())
+        return TicksToMicroseconds(g_tsdcCapture.GetStats().maxPresentWorkTicks);
+    return g_tsdcLastMaxPresentUs.load();
+}
+extern "C" __declspec(dllexport) unsigned int __cdecl Recorder_GetTSDCReadbackAvgUs() {
+    if (g_tsdcActive.load()) {
+        const tsdc::Stats stats = g_tsdcCapture.GetStats();
+        const std::uint64_t averageTicks = stats.stripesIssued
+            ? stats.readbackCallTicks / stats.stripesIssued : 0;
+        return TicksToMicroseconds(averageTicks);
+    }
+    return g_tsdcLastReadbackAvgUs.load();
+}
 extern "C" __declspec(dllexport) unsigned int __cdecl Recorder_GetWritten() { return g_writtenFrames.load(); }
 extern "C" __declspec(dllexport) long long __cdecl Recorder_GetElapsedMs() {
     if (!g_recording.load()) return 0;
