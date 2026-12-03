@@ -245,6 +245,7 @@ static bool __stdcall SubmitTSDCFrame(void*, const std::uint8_t* bgra,
         g_videoQueue.emplace_back(std::move(packet));
         ++g_videoQueued;
         ++g_writtenFrames;
+        UpdateProfilePeak(g_profileVideoQueuePeak, static_cast<UINT>(g_videoQueue.size()));
         g_queueCv.notify_one();
         return true;
     } catch (...) {
@@ -772,13 +773,20 @@ static void WriterMain() {
     if (g_writerReadyEvent) SetEvent(g_writerReadyEvent);
     if (ready && g_writerGoEvent) WaitForSingleObject(g_writerGoEvent, INFINITE);
 
+    FILE* profileFile = nullptr;
+    if (ready && !g_profilePath.empty()) {
+        _wfopen_s(&profileFile, g_profilePath.c_str(), L"wt");
+        if (profileFile) WriteProfileHeader(profileFile);
+    }
+    auto nextProfileWrite = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+
     if (ready) {
         for (;;) {
             Packet packet{};
             bool havePacket = false;
             {
                 std::unique_lock<std::mutex> lock(g_queueMutex);
-                g_queueCv.wait(lock, [] {
+                g_queueCv.wait_until(lock, nextProfileWrite, [] {
                     return !g_videoQueue.empty() || !g_audioQueue.empty() || !g_recording.load();
                 });
                 if (g_videoQueue.empty() && g_audioQueue.empty() && !g_recording.load()) break;
@@ -793,15 +801,29 @@ static void WriterMain() {
                 } else if (!g_videoQueue.empty()) {
                     packet = std::move(g_videoQueue.front()); g_videoQueue.pop_front(); --g_videoQueued;
                 }
-                havePacket = true;
+                havePacket = packet.kind == PacketKind::Video
+                    ? (!packet.bytes.empty() && packet.duration > 0)
+                    : (!packet.bytes.empty() && packet.duration > 0);
             }
             g_queueCv.notify_all();
+
+            if (profileFile && std::chrono::steady_clock::now() >= nextProfileWrite) {
+                WriteProfileRow(profileFile);
+                nextProfileWrite = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            }
             if (!havePacket) continue;
+
             ComPtr<IMFSample> sample;
+            std::uint64_t stageStarted = ProfileQpcNow();
             hr = MakeSample(packet, &sample);
+            std::uint64_t stageEnded = ProfileQpcNow();
+            if (stageEnded >= stageStarted) RecordProfile(g_profileMakeSample, stageEnded - stageStarted);
             if (SUCCEEDED(hr)) {
                 const DWORD stream = packet.kind == PacketKind::Video ? videoStream : audioStream;
+                stageStarted = ProfileQpcNow();
                 hr = sinkWriter->WriteSample(stream, sample.Get());
+                stageEnded = ProfileQpcNow();
+                if (stageEnded >= stageStarted) RecordProfile(g_profileWriteSample, stageEnded - stageStarted);
             }
             if (FAILED(hr)) {
                 SetError("Media Foundation failed while writing a sample (HRESULT " + std::to_string(static_cast<unsigned long>(hr)) + ")");
@@ -812,9 +834,18 @@ static void WriterMain() {
                 break;
             }
         }
+        const std::uint64_t finalizeStarted = ProfileQpcNow();
         HRESULT finishResult = sinkWriter->Finalize();
+        const std::uint64_t finalizeEnded = ProfileQpcNow();
+        if (finalizeEnded >= finalizeStarted)
+            RecordProfile(g_profileFinalize, finalizeEnded - finalizeStarted);
         if (FAILED(finishResult)) SetError("MP4 finalization failed (HRESULT " + std::to_string(static_cast<unsigned long>(finishResult)) + ")");
     }
+    if (profileFile) {
+        WriteProfileRow(profileFile);
+        std::fclose(profileFile);
+    }
+    g_profileActive.store(false, std::memory_order_relaxed);
     sinkWriter.Reset();
     if (mfStarted) MFShutdown();
     if (SUCCEEDED(comResult)) CoUninitialize();
@@ -827,6 +858,7 @@ static void CloseSyncEvents() {
 }
 static void FailedStartCleanup() {
     g_recording = false;
+    g_profileActive.store(false, std::memory_order_relaxed);
     g_audioStop = true;
     g_stopRequested = false;
     g_tsdcAttempted = false;
@@ -857,6 +889,23 @@ static bool StartRecorder(const Config& requested) {
     g_droppedFrames = 0;
     g_writtenFrames = 0;
     g_videoQueued = 0;
+    g_audioDropped.store(0, std::memory_order_relaxed);
+    g_profileVideoQueuePeak.store(0, std::memory_order_relaxed);
+    g_profileAudioQueuePeak.store(0, std::memory_order_relaxed);
+    ResetProfileMetric(g_profilePresentInterval);
+    ResetProfileMetric(g_profileCaptureHook);
+    ResetProfileMetric(g_profileGamePresent);
+    ResetProfileMetric(g_profileLegacyStretch);
+    ResetProfileMetric(g_profileLegacyReadback);
+    ResetProfileMetric(g_profileLegacyLock);
+    ResetProfileMetric(g_profileLegacyCopy);
+    ResetProfileMetric(g_profileMakeSample);
+    ResetProfileMetric(g_profileWriteSample);
+    ResetProfileMetric(g_profileFinalize);
+    ResetProfileMetric(g_profileAudioQueueWait);
+    g_profileLastPresentTicks.store(0, std::memory_order_relaxed);
+    g_profileStartTicks.store(0, std::memory_order_relaxed);
+    g_profileActive.store(false, std::memory_order_relaxed);
     g_tsdcDroppedFinal = 0;
     g_tsdcLastMaxPresentUs = 0;
     g_tsdcLastReadbackAvgUs = 0;
@@ -882,6 +931,10 @@ static bool StartRecorder(const Config& requested) {
         << std::setw(2) << st.wMonth << std::setw(2) << st.wDay << L"_"
         << std::setw(2) << st.wHour << std::setw(2) << st.wMinute << std::setw(2) << st.wSecond << L".mp4";
     g_outputPath = g_gameDirectory + L"Recordings\\" + filename.str();
+    g_profilePath = g_outputPath;
+    const size_t extension = g_profilePath.find_last_of(L'.');
+    if (extension != std::wstring::npos) g_profilePath.resize(extension);
+    g_profilePath += L".profile.csv";
     CreateDirectoryW((g_gameDirectory + L"Recordings").c_str(), nullptr);
 
     g_writerReadyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -907,6 +960,9 @@ static bool StartRecorder(const Config& requested) {
     LARGE_INTEGER qpf{}; QueryPerformanceFrequency(&qpf); g_qpcFrequency = qpf;
     g_startQpcHns = QpcHns();
     g_pauseAccumHns = 0;
+    g_profileStartTicks.store(ProfileQpcNow(), std::memory_order_relaxed);
+    g_profileLastPresentTicks.store(0, std::memory_order_relaxed);
+    g_profileActive.store(true, std::memory_order_relaxed);
     g_recording = true;
     if (g_writerGoEvent) SetEvent(g_writerGoEvent);
     if (g_audioGoEvent) SetEvent(g_audioGoEvent);
