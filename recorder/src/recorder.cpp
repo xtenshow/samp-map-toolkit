@@ -111,6 +111,31 @@ static std::atomic<UINT> g_tsdcDroppedFinal{0};
 static std::atomic<UINT> g_tsdcLastMaxPresentUs{0};
 static std::atomic<UINT> g_tsdcLastReadbackAvgUs{0};
 static std::vector<BYTE> g_lastFrame;
+
+struct ProfileMetric {
+    std::atomic<std::uint64_t> count{0};
+    std::atomic<std::uint64_t> totalTicks{0};
+    std::atomic<std::uint64_t> maxTicks{0};
+};
+static ProfileMetric g_profilePresentInterval;
+static ProfileMetric g_profileCaptureHook;
+static ProfileMetric g_profileGamePresent;
+static ProfileMetric g_profileLegacyStretch;
+static ProfileMetric g_profileLegacyReadback;
+static ProfileMetric g_profileLegacyLock;
+static ProfileMetric g_profileLegacyCopy;
+static ProfileMetric g_profileMakeSample;
+static ProfileMetric g_profileWriteSample;
+static ProfileMetric g_profileFinalize;
+static ProfileMetric g_profileAudioQueueWait;
+static std::atomic<bool> g_profileActive{false};
+static std::atomic<std::uint64_t> g_profileLastPresentTicks{0};
+static std::atomic<std::uint64_t> g_profileStartTicks{0};
+static std::atomic<UINT> g_profileVideoQueuePeak{0};
+static std::atomic<UINT> g_profileAudioQueuePeak{0};
+static std::atomic<UINT> g_audioDropped{0};
+static std::wstring g_profilePath;
+
 static HRESULT (WINAPI* g_originalPresent)(IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*) = nullptr;
 static HRESULT (WINAPI* g_originalReset)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*) = nullptr;
 
@@ -121,6 +146,28 @@ static void SetError(const std::string& value) {
 static std::string GetError() {
     std::lock_guard<std::mutex> lock(g_errorMutex);
     return g_lastError;
+}
+static std::uint64_t ProfileQpcNow() {
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    return static_cast<std::uint64_t>(now.QuadPart);
+}
+static void RecordProfile(ProfileMetric& metric, std::uint64_t ticks) {
+    metric.count.fetch_add(1, std::memory_order_relaxed);
+    metric.totalTicks.fetch_add(ticks, std::memory_order_relaxed);
+    std::uint64_t current = metric.maxTicks.load(std::memory_order_relaxed);
+    while (current < ticks && !metric.maxTicks.compare_exchange_weak(
+        current, ticks, std::memory_order_relaxed, std::memory_order_relaxed)) {}
+}
+static void ResetProfileMetric(ProfileMetric& metric) {
+    metric.count.store(0, std::memory_order_relaxed);
+    metric.totalTicks.store(0, std::memory_order_relaxed);
+    metric.maxTicks.store(0, std::memory_order_relaxed);
+}
+static void UpdateProfilePeak(std::atomic<UINT>& peak, UINT value) {
+    UINT current = peak.load(std::memory_order_relaxed);
+    while (current < value && !peak.compare_exchange_weak(
+        current, value, std::memory_order_relaxed, std::memory_order_relaxed)) {}
 }
 static LONGLONG QpcHns() {
     LARGE_INTEGER now{};
@@ -172,6 +219,7 @@ static bool PushVideo(Packet&& packet) {
     }
     g_videoQueue.emplace_back(std::move(packet));
     ++g_videoQueued;
+    UpdateProfilePeak(g_profileVideoQueuePeak, static_cast<UINT>(g_videoQueue.size()));
     g_queueCv.notify_one();
     return true;
 }
@@ -206,11 +254,19 @@ static bool __stdcall SubmitTSDCFrame(void*, const std::uint8_t* bgra,
 
 static bool PushAudio(Packet&& packet) {
     std::unique_lock<std::mutex> lock(g_queueMutex);
+    const std::uint64_t waitStarted = ProfileQpcNow();
     g_queueCv.wait_for(lock, std::chrono::milliseconds(40), [] {
         return g_audioQueue.size() < 96 || !g_recording.load() || g_audioStop.load();
     });
-    if (!g_recording.load() || g_audioStop.load() || g_audioQueue.size() >= 96) return false;
+    const std::uint64_t waitEnded = ProfileQpcNow();
+    if (waitEnded >= waitStarted)
+        RecordProfile(g_profileAudioQueueWait, waitEnded - waitStarted);
+    if (!g_recording.load() || g_audioStop.load() || g_audioQueue.size() >= 96) {
+        g_audioDropped.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
     g_audioQueue.emplace_back(std::move(packet));
+    UpdateProfilePeak(g_profileAudioQueuePeak, static_cast<UINT>(g_audioQueue.size()));
     g_queueCv.notify_one();
     return true;
 }
@@ -225,13 +281,24 @@ static void CaptureFrame(IDirect3DDevice9* device) {
     if (!EnsureCaptureSurfaces(device)) return;
     IDirect3DSurface9* backBuffer = nullptr;
     if (FAILED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer))) return;
+    std::uint64_t stageStarted = ProfileQpcNow();
     HRESULT hr = device->StretchRect(backBuffer, nullptr, g_renderSurface, nullptr, D3DTEXF_LINEAR);
+    std::uint64_t stageEnded = ProfileQpcNow();
+    if (stageEnded >= stageStarted) RecordProfile(g_profileLegacyStretch, stageEnded - stageStarted);
     backBuffer->Release();
     if (FAILED(hr)) return;
-    if (FAILED(device->GetRenderTargetData(g_renderSurface, g_systemSurface))) return;
+    stageStarted = ProfileQpcNow();
+    hr = device->GetRenderTargetData(g_renderSurface, g_systemSurface);
+    stageEnded = ProfileQpcNow();
+    if (stageEnded >= stageStarted) RecordProfile(g_profileLegacyReadback, stageEnded - stageStarted);
+    if (FAILED(hr)) return;
 
     D3DLOCKED_RECT locked{};
-    if (FAILED(g_systemSurface->LockRect(&locked, nullptr, D3DLOCK_READONLY))) return;
+    stageStarted = ProfileQpcNow();
+    hr = g_systemSurface->LockRect(&locked, nullptr, D3DLOCK_READONLY);
+    stageEnded = ProfileQpcNow();
+    if (stageEnded >= stageStarted) RecordProfile(g_profileLegacyLock, stageEnded - stageStarted);
+    if (FAILED(hr)) return;
     Packet packet{};
     packet.kind = PacketKind::Video;
     packet.time = TimelineHns(QpcHns());
@@ -243,10 +310,13 @@ static void CaptureFrame(IDirect3DDevice9* device) {
     const size_t rowBytes = static_cast<size_t>(g_cfg.width) * 4;
     packet.bytes.resize(rowBytes * g_cfg.height);
     const BYTE* source = static_cast<const BYTE*>(locked.pBits);
+    stageStarted = ProfileQpcNow();
     for (UINT y = 0; y < g_cfg.height; ++y) {
         memcpy(packet.bytes.data() + static_cast<size_t>(y) * rowBytes,
             source + static_cast<size_t>(y) * locked.Pitch, rowBytes);
     }
+    stageEnded = ProfileQpcNow();
+    if (stageEnded >= stageStarted) RecordProfile(g_profileLegacyCopy, stageEnded - stageStarted);
     g_systemSurface->UnlockRect();
     if (PushVideo(std::move(packet))) ++g_writtenFrames;
 }
@@ -256,6 +326,89 @@ static UINT TicksToMicroseconds(std::uint64_t ticks) {
     const long double value = static_cast<long double>(ticks) * 1000000.0L /
                               static_cast<long double>(frequency);
     return static_cast<UINT>(std::min<long double>(value, 4294967295.0L));
+}
+static double AverageUs(std::uint64_t ticks, std::uint64_t count) {
+    if (!count || g_qpcFrequency.QuadPart <= 0) return 0.0;
+    return static_cast<double>(ticks) * 1000000.0 /
+        static_cast<double>(g_qpcFrequency.QuadPart) / static_cast<double>(count);
+}
+static double MaximumUs(std::uint64_t ticks) {
+    if (g_qpcFrequency.QuadPart <= 0) return 0.0;
+    return static_cast<double>(ticks) * 1000000.0 /
+        static_cast<double>(g_qpcFrequency.QuadPart);
+}
+static void WriteProfileHeader(FILE* file) {
+    if (!file) return;
+    std::fprintf(file,
+        "elapsed_s,present_calls,present_interval_avg_us,present_interval_max_us,present_fps_avg,"
+        "capture_hook_avg_us,capture_hook_max_us,game_present_avg_us,game_present_max_us,"
+        "tsdc_present_avg_us,tsdc_present_max_us,snapshot_stretch_avg_us,stripe_stretch_avg_us,"
+        "getrendertargetdata_avg_us,query_getdata_avg_us,lockrect_avg_us,unlockrect_avg_us,"
+        "cpu_copy_avg_us,submit_callback_avg_us,legacy_stretch_avg_us,legacy_readback_avg_us,"
+        "legacy_lockrect_avg_us,legacy_cpu_copy_avg_us,make_sample_avg_us,write_sample_avg_us,"
+        "finalize_ms,audio_queue_wait_avg_us,video_queue_depth,audio_queue_depth,"
+        "video_queue_peak,audio_queue_peak,video_dropped,audio_dropped,tsdc_frames_submitted,"
+        "tsdc_frames_dropped\n");
+    std::fflush(file);
+}
+static void WriteProfileRow(FILE* file) {
+    if (!file) return;
+    const std::uint64_t now = ProfileQpcNow();
+    const std::uint64_t started = g_profileStartTicks.load(std::memory_order_relaxed);
+    const double elapsed = (now >= started && started != 0)
+        ? static_cast<double>(now - started) / static_cast<double>(g_qpcFrequency.QuadPart) : 0.0;
+    const auto pCount = g_profilePresentInterval.count.load(std::memory_order_relaxed);
+    const auto pTotal = g_profilePresentInterval.totalTicks.load(std::memory_order_relaxed);
+    const double pAvg = AverageUs(pTotal, pCount);
+    const tsdc::Stats t = g_tsdcCapture.GetStats();
+    UINT videoDepth = 0, audioDepth = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_queueMutex);
+        videoDepth = static_cast<UINT>(g_videoQueue.size());
+        audioDepth = static_cast<UINT>(g_audioQueue.size());
+    }
+    const double finalizeMs = AverageUs(
+        g_profileFinalize.totalTicks.load(std::memory_order_relaxed),
+        g_profileFinalize.count.load(std::memory_order_relaxed)) / 1000.0;
+    std::fprintf(file,
+        "%.3f,%llu,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,"
+        "%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,"
+        "%.3f,%.3f,%.3f,%.3f,%u,%u,%u,%u,%u,%u,%llu,%llu\n",
+        elapsed,
+        static_cast<unsigned long long>(pCount),
+        pAvg,
+        MaximumUs(g_profilePresentInterval.maxTicks.load(std::memory_order_relaxed)),
+        pAvg > 0.0 ? 1000000.0 / pAvg : 0.0,
+        AverageUs(g_profileCaptureHook.totalTicks.load(), g_profileCaptureHook.count.load()),
+        MaximumUs(g_profileCaptureHook.maxTicks.load()),
+        AverageUs(g_profileGamePresent.totalTicks.load(), g_profileGamePresent.count.load()),
+        MaximumUs(g_profileGamePresent.maxTicks.load()),
+        AverageUs(t.presentWorkTicks, t.presentCalls),
+        MaximumUs(t.maxPresentWorkTicks),
+        AverageUs(t.snapshotStretchTicks, t.snapshotStretchCalls),
+        AverageUs(t.stripeStretchTicks, t.stripeStretchCalls),
+        AverageUs(t.getRenderTargetDataTicks, t.getRenderTargetDataCalls),
+        AverageUs(t.queryPollTicks, t.queryPollCalls),
+        AverageUs(t.lockRectTicks, t.lockRectCalls),
+        AverageUs(t.unlockRectTicks, t.unlockRectCalls),
+        AverageUs(t.cpuCopyTicks, t.cpuCopyCalls),
+        AverageUs(t.submitCallbackTicks, t.submitCallbackCalls),
+        AverageUs(g_profileLegacyStretch.totalTicks.load(), g_profileLegacyStretch.count.load()),
+        AverageUs(g_profileLegacyReadback.totalTicks.load(), g_profileLegacyReadback.count.load()),
+        AverageUs(g_profileLegacyLock.totalTicks.load(), g_profileLegacyLock.count.load()),
+        AverageUs(g_profileLegacyCopy.totalTicks.load(), g_profileLegacyCopy.count.load()),
+        AverageUs(g_profileMakeSample.totalTicks.load(), g_profileMakeSample.count.load()),
+        AverageUs(g_profileWriteSample.totalTicks.load(), g_profileWriteSample.count.load()),
+        finalizeMs,
+        AverageUs(g_profileAudioQueueWait.totalTicks.load(), g_profileAudioQueueWait.count.load()),
+        videoDepth, audioDepth,
+        g_profileVideoQueuePeak.load(std::memory_order_relaxed),
+        g_profileAudioQueuePeak.load(std::memory_order_relaxed),
+        g_droppedFrames.load(std::memory_order_relaxed),
+        g_audioDropped.load(std::memory_order_relaxed),
+        static_cast<unsigned long long>(t.framesSubmitted),
+        static_cast<unsigned long long>(t.framesDropped));
+    std::fflush(file);
 }
 
 static void ShutdownCaptureOnGameThread() {
@@ -318,6 +471,15 @@ static void FinishStopOnGameThread() {
 
 static HRESULT WINAPI HookPresent(IDirect3DDevice9* device, const RECT* source, const RECT* target,
     HWND window, const RGNDATA* dirty) {
+    const bool profile = g_profileActive.load(std::memory_order_relaxed);
+    const std::uint64_t hookStarted = profile ? ProfileQpcNow() : 0;
+    if (profile) {
+        const std::uint64_t previous = g_profileLastPresentTicks.exchange(
+            hookStarted, std::memory_order_relaxed);
+        if (previous != 0 && hookStarted >= previous)
+            RecordProfile(g_profilePresentInterval, hookStarted - previous);
+    }
+
     DWORD noThread = 0;
     g_presentThreadId.compare_exchange_strong(noThread, GetCurrentThreadId());
     const bool stopRequested = g_stopRequested.load();
@@ -327,9 +489,22 @@ static HRESULT WINAPI HookPresent(IDirect3DDevice9* device, const RECT* source, 
     if (stopRequested || failedOrStopped) {
         FinishStopOnGameThread();
     } else if (g_recording.load() && !g_paused.load()) {
+        const std::uint64_t captureStarted = profile ? ProfileQpcNow() : 0;
         CaptureWithTSDC(device);
+        if (profile) {
+            const std::uint64_t captureEnded = ProfileQpcNow();
+            if (captureEnded >= captureStarted)
+                RecordProfile(g_profileCaptureHook, captureEnded - captureStarted);
+        }
     }
-    return g_originalPresent(device, source, target, window, dirty);
+    const std::uint64_t presentStarted = profile ? ProfileQpcNow() : 0;
+    const HRESULT result = g_originalPresent(device, source, target, window, dirty);
+    if (profile) {
+        const std::uint64_t presentEnded = ProfileQpcNow();
+        if (presentEnded >= presentStarted)
+            RecordProfile(g_profileGamePresent, presentEnded - presentStarted);
+    }
+    return result;
 }
 
 static HRESULT WINAPI HookReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* params) {
