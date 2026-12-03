@@ -14,6 +14,9 @@ int __cdecl Recorder_IsRecording(void);
 int __cdecl Recorder_IsPaused(void);
 unsigned int __cdecl Recorder_GetDropped(void);
 unsigned int __cdecl Recorder_GetWritten(void);
+int __cdecl Recorder_IsTSDC(void);
+unsigned int __cdecl Recorder_GetTSDCMaxPresentUs(void);
+unsigned int __cdecl Recorder_GetTSDCReadbackAvgUs(void);
 long long __cdecl Recorder_GetElapsedMs(void);
 void __cdecl Recorder_GetLastError(char* output, int length);
 ]]
@@ -102,13 +105,19 @@ imgui.OnFrame(
             imgui.TextColored(imgui.ImVec4(1.0, 0.28, 0.28, 1.0), u8'RECORDING  ' .. formatTime(recorder.Recorder_GetElapsedMs()))
             imgui.Text(u8'Frames queued: ' .. tostring(recorder.Recorder_GetWritten()))
             imgui.Text(u8'Dropped frames: ' .. tostring(recorder.Recorder_GetDropped()))
+            local tsdcActive = recorder.Recorder_IsTSDC() ~= 0
+            imgui.Text(u8'Capture path: ' .. (tsdcActive and 'TSDC Deferred' or 'Compatibility'))
+            if tsdcActive then
+                imgui.Text(u8'M​​ax Present work: ' .. tostring(recorder.Recorder_GetTSDCMaxPresentUs()) .. ' us')
+                imgui.Text(u8'Avg stripe transfer: ' .. tostring(recorder.Recorder_GetTSDCReadbackAvgUs()) .. ' us')
+            end
             if imgui.Button(paused and u8'RESUME' or u8'PAUSE', imgui.ImVec2(120, 34)) then
                 recorder.Recorder_Pause(paused and 0 or 1)
             end
             imgui.SameLine()
             if imgui.Button(u8'SAVE & STOP', imgui.ImVec2(140, 34)) then
                 recorder.Recorder_Stop()
-                chat('Recording stopped. Check the Recordings folder.')
+                chat('Stop requested. Finalizing the MP4...')
             end
         else
             if imgui.Button(u8'S T A R T   R E C O R D I N G', imgui.ImVec2(-1, 38)) then
