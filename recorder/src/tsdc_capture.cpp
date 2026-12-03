@@ -77,6 +77,8 @@ bool Capture::Initialize(IDirect3DDevice9* device,
     m_getRenderTargetDataCalls.store(0, std::memory_order_relaxed);
     m_queryPollTicks.store(0, std::memory_order_relaxed);
     m_queryPollCalls.store(0, std::memory_order_relaxed);
+    m_queryReadyLatencyTicks.store(0, std::memory_order_relaxed);
+    m_queryReadyLatencyCalls.store(0, std::memory_order_relaxed);
     m_lockRectTicks.store(0, std::memory_order_relaxed);
     m_lockRectCalls.store(0, std::memory_order_relaxed);
     m_unlockRectTicks.store(0, std::memory_order_relaxed);
@@ -282,6 +284,7 @@ void Capture::StartSnapshot(IDirect3DSurface9* sourceBackBuffer,
         stripe.locked = false;
         stripe.done = false;
         stripe.noFence = false;
+        stripe.queryIssuedAtTicks = 0;
         stripe.copyDone.store(false, std::memory_order_relaxed);
         stripe.lockedRect = {};
     }
@@ -355,6 +358,7 @@ bool Capture::IssueStripe(FrameJob& job, UINT stripeIndex) noexcept {
     }
 
     stripe.issued = true;
+    stripe.queryIssuedAtTicks = QpcNow();
     ++job.issuedCount;
     m_stripesIssued.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -405,6 +409,14 @@ void Capture::PollQueriesAndCopies() noexcept {
             m_queryPollCalls.fetch_add(1, std::memory_order_relaxed);
             if (queryResult == S_FALSE)
                 continue; // never flush/wait in Present
+            if (SUCCEEDED(queryResult) && stripe.queryIssuedAtTicks != 0) {
+                const std::uint64_t readyAt = QpcNow();
+                if (readyAt >= stripe.queryIssuedAtTicks)
+                    m_queryReadyLatencyTicks.fetch_add(
+                        readyAt - stripe.queryIssuedAtTicks, std::memory_order_relaxed);
+                m_queryReadyLatencyCalls.fetch_add(1, std::memory_order_relaxed);
+                stripe.queryIssuedAtTicks = 0;
+            }
             if (FAILED(queryResult)) {
                 job.dropping.store(true, std::memory_order_release);
                 stripe.done = true;
@@ -699,6 +711,8 @@ Stats Capture::GetStats() const noexcept {
     s.getRenderTargetDataCalls = m_getRenderTargetDataCalls.load(std::memory_order_relaxed);
     s.queryPollTicks = m_queryPollTicks.load(std::memory_order_relaxed);
     s.queryPollCalls = m_queryPollCalls.load(std::memory_order_relaxed);
+    s.queryReadyLatencyTicks = m_queryReadyLatencyTicks.load(std::memory_order_relaxed);
+    s.queryReadyLatencyCalls = m_queryReadyLatencyCalls.load(std::memory_order_relaxed);
     s.lockRectTicks = m_lockRectTicks.load(std::memory_order_relaxed);
     s.lockRectCalls = m_lockRectCalls.load(std::memory_order_relaxed);
     s.unlockRectTicks = m_unlockRectTicks.load(std::memory_order_relaxed);
