@@ -106,6 +106,7 @@ static tsdc::Capture g_tsdcCapture;
 static std::atomic<bool> g_tsdcActive{false};
 static std::atomic<bool> g_tsdcAttempted{false};
 static std::atomic<bool> g_stopRequested{false};
+static std::atomic<DWORD> g_presentThreadId{0};
 static std::atomic<UINT> g_tsdcDroppedFinal{0};
 static std::atomic<UINT> g_tsdcLastMaxPresentUs{0};
 static std::atomic<UINT> g_tsdcLastReadbackAvgUs{0};
@@ -317,6 +318,8 @@ static void FinishStopOnGameThread() {
 
 static HRESULT WINAPI HookPresent(IDirect3DDevice9* device, const RECT* source, const RECT* target,
     HWND window, const RGNDATA* dirty) {
+    DWORD noThread = 0;
+    g_presentThreadId.compare_exchange_strong(noThread, GetCurrentThreadId());
     const bool stopRequested = g_stopRequested.load();
     const bool failedOrStopped = !g_recording.load() &&
         (g_tsdcActive.load() || g_tsdcAttempted.load() || g_surfaceDevice != nullptr);
@@ -330,6 +333,8 @@ static HRESULT WINAPI HookPresent(IDirect3DDevice9* device, const RECT* source, 
 }
 
 static HRESULT WINAPI HookReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* params) {
+    DWORD noThread = 0;
+    g_presentThreadId.compare_exchange_strong(noThread, GetCurrentThreadId());
     // All D3D9 resources are released on the thread that owns the device.
     ShutdownCaptureOnGameThread();
     return g_originalReset(device, params);
@@ -733,10 +738,29 @@ static bool StartRecorder(const Config& requested) {
     return true;
 }
 static void StopRecorder() {
-    if (!g_recording.load()) return;
-    // The D3D9 resources belong to the Present thread. Ask that thread to drain
-    // and destroy TSDC on its next frame; the writer finalizes after the queue drains.
-    g_stopRequested.store(true);
+    const DWORD ownerThread = g_presentThreadId.load();
+    const bool onDeviceThread = ownerThread != 0 && ownerThread == GetCurrentThreadId();
+
+    if (g_recording.load()) {
+        g_stopRequested.store(true);
+        if (!onDeviceThread)
+            return;
+        // The usual MoonLoader call is on the game's render thread. In that case
+        // it is safe to drain and release D3D9 resources immediately here.
+        FinishStopOnGameThread();
+    } else if (onDeviceThread &&
+               (g_tsdcActive.load() || g_tsdcAttempted.load() || g_surfaceDevice != nullptr)) {
+        FinishStopOnGameThread();
+    }
+
+    // Stop requests made on a non-device thread are completed by the next Present;
+    // their joinable threads are joined by the next StartRecorder call.
+    if (onDeviceThread) {
+        if (g_audioThread.joinable()) g_audioThread.join();
+        g_queueCv.notify_all();
+        if (g_writerThread.joinable()) g_writerThread.join();
+        CloseSyncEvents();
+    }
 }
 
 extern "C" __declspec(dllexport) int __cdecl Recorder_Start(int width, int height, int fps, int bitrate, int audio) {
