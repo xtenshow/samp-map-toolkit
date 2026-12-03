@@ -71,6 +71,7 @@ bool Capture::Initialize(IDirect3DDevice9* device,
     m_queueHead.store(0, std::memory_order_relaxed);
     m_queueTail.store(0, std::memory_order_relaxed);
     m_nextSerial = 1;
+    m_nextSubmitSerial = 1;
     m_dispatchCursor = 0;
     m_device->AddRef();
     m_captureIntervalTicks = m_qpcFrequency / m_config.fps;
@@ -193,6 +194,7 @@ void Capture::ReleaseResources() noexcept {
         job.issuedCount = job.doneCount = 0;
         job.completedMask.store(0, std::memory_order_relaxed);
         job.submitted.store(false, std::memory_order_relaxed);
+        job.readyToSubmit.store(false, std::memory_order_relaxed);
         job.dropping.store(false, std::memory_order_relaxed);
         job.pixelsPtr = nullptr;
         m_frameStorage[j].clear();
@@ -250,6 +252,7 @@ void Capture::StartSnapshot(IDirect3DSurface9* sourceBackBuffer,
     job->doneCount = 0;
     job->completedMask.store(0, std::memory_order_relaxed);
     job->submitted.store(false, std::memory_order_relaxed);
+    job->readyToSubmit.store(false, std::memory_order_relaxed);
     job->dropping.store(false, std::memory_order_relaxed);
     for (UINT s = 0; s < m_config.stripes; ++s) {
         Stripe& stripe = job->stripes[s];
@@ -407,7 +410,10 @@ void Capture::PollQueriesAndCopies() noexcept {
 
         if (job.dropping.load(std::memory_order_acquire) &&
             job.doneCount == m_config.stripes && job.issuedCount == m_config.stripes) {
-            job.submitted.store(true, std::memory_order_release);
+            // Publish even dropped jobs to the ordered worker so later PTS values
+            // cannot pass an earlier frame that has been discarded.
+            job.readyToSubmit.store(true, std::memory_order_release);
+            SetEvent(m_wakeEvent);
         }
     }
 }
@@ -515,17 +521,40 @@ void Capture::CopyOne(const CopyTask& task) noexcept {
     const UINT completed = job.completedMask.fetch_or(bit, std::memory_order_acq_rel) | bit;
     const UINT allMask = (1u << m_config.stripes) - 1u;
 
-    if (completed == allMask && !job.dropping.load(std::memory_order_acquire)) {
-        const bool accepted = m_submit && m_submit(
-            m_user, output.data(), output.size(), m_config.width, m_config.height, job.pts100ns);
-        if (accepted)
-            m_framesSubmitted.fetch_add(1, std::memory_order_relaxed);
-        else
-            job.dropping.store(true, std::memory_order_release);
-        job.submitted.store(true, std::memory_order_release);
-    }
+    if (completed == allMask)
+        job.readyToSubmit.store(true, std::memory_order_release);
 
     stripe.copyDone.store(true, std::memory_order_release);
+}
+
+void Capture::TrySubmitReadyFrames() noexcept {
+    for (;;) {
+        FrameJob* expected = nullptr;
+        for (UINT j = 0; j < kMaxJobs; ++j) {
+            FrameJob& candidate = m_jobs[j];
+            if (candidate.readyToSubmit.load(std::memory_order_acquire) &&
+                candidate.serial == m_nextSubmitSerial) {
+                expected = &candidate;
+                break;
+            }
+        }
+        if (!expected)
+            return;
+
+        if (!expected->dropping.load(std::memory_order_acquire)) {
+            const std::vector<std::uint8_t>& output = *expected->pixelsPtr;
+            const bool accepted = m_submit && m_submit(
+                m_user, output.data(), output.size(), m_config.width,
+                m_config.height, expected->pts100ns);
+            if (accepted)
+                m_framesSubmitted.fetch_add(1, std::memory_order_relaxed);
+            else
+                expected->dropping.store(true, std::memory_order_release);
+        }
+
+        expected->submitted.store(true, std::memory_order_release);
+        ++m_nextSubmitSerial;
+    }
 }
 
 void Capture::WorkerLoop() noexcept {
@@ -536,6 +565,8 @@ void Capture::WorkerLoop() noexcept {
             didWork = true;
             CopyOne(task);
         }
+
+        TrySubmitReadyFrames();
 
         if (m_stopWorker.load(std::memory_order_acquire)) {
             // The producer is stopped before this flag is set; an empty queue is final.
