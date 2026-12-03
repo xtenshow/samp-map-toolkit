@@ -12,7 +12,7 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(minhook)
 
-add_library(SA-MP-Recorder SHARED src/recorder.cpp)
+add_library(SA-MP-Recorder SHARED src/recorder.cpp src/tsdc_capture.cpp)
 target_compile_features(SA-MP-Recorder PRIVATE cxx_std_17)
 target_compile_definitions(SA-MP-Recorder PRIVATE _WIN32_WINNT=0x0601)
 target_link_libraries(SA-MP-Recorder PRIVATE minhook d3d9 mfplat mfreadwrite mfuuid ole32 uuid avrt)
