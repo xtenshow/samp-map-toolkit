@@ -60,6 +60,8 @@ struct Stats {
     std::uint64_t getRenderTargetDataCalls = 0;
     std::uint64_t queryPollTicks = 0;
     std::uint64_t queryPollCalls = 0;
+    std::uint64_t queryReadyLatencyTicks = 0;
+    std::uint64_t queryReadyLatencyCalls = 0;
     std::uint64_t lockRectTicks = 0;
     std::uint64_t lockRectCalls = 0;
     std::uint64_t unlockRectTicks = 0;
@@ -112,6 +114,7 @@ private:
         bool locked = false;       // game thread only
         bool done = false;         // game thread only
         bool noFence = false;      // query Issue failed after a GPU copy was queued
+        std::uint64_t queryIssuedAtTicks = 0; // game thread only
         std::atomic<bool> copyDone{false};
         D3DLOCKED_RECT lockedRect{}; // owned/locked by game thread; bytes read by worker
     };
@@ -202,6 +205,8 @@ private:
     std::atomic<std::uint64_t> m_getRenderTargetDataCalls{0};
     std::atomic<std::uint64_t> m_queryPollTicks{0};
     std::atomic<std::uint64_t> m_queryPollCalls{0};
+    std::atomic<std::uint64_t> m_queryReadyLatencyTicks{0};
+    std::atomic<std::uint64_t> m_queryReadyLatencyCalls{0};
     std::atomic<std::uint64_t> m_lockRectTicks{0};
     std::atomic<std::uint64_t> m_lockRectCalls{0};
     std::atomic<std::uint64_t> m_unlockRectTicks{0};
