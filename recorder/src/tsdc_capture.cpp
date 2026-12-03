@@ -68,6 +68,23 @@ bool Capture::Initialize(IDirect3DDevice9* device,
     m_copyQueueOverflows.store(0, std::memory_order_relaxed);
     m_readbackCallTicks.store(0, std::memory_order_relaxed);
     m_maxPresentWorkTicks.store(0, std::memory_order_relaxed);
+    m_presentWorkTicks.store(0, std::memory_order_relaxed);
+    m_snapshotStretchTicks.store(0, std::memory_order_relaxed);
+    m_snapshotStretchCalls.store(0, std::memory_order_relaxed);
+    m_stripeStretchTicks.store(0, std::memory_order_relaxed);
+    m_stripeStretchCalls.store(0, std::memory_order_relaxed);
+    m_getRenderTargetDataTicks.store(0, std::memory_order_relaxed);
+    m_getRenderTargetDataCalls.store(0, std::memory_order_relaxed);
+    m_queryPollTicks.store(0, std::memory_order_relaxed);
+    m_queryPollCalls.store(0, std::memory_order_relaxed);
+    m_lockRectTicks.store(0, std::memory_order_relaxed);
+    m_lockRectCalls.store(0, std::memory_order_relaxed);
+    m_unlockRectTicks.store(0, std::memory_order_relaxed);
+    m_unlockRectCalls.store(0, std::memory_order_relaxed);
+    m_cpuCopyTicks.store(0, std::memory_order_relaxed);
+    m_cpuCopyCalls.store(0, std::memory_order_relaxed);
+    m_submitCallbackTicks.store(0, std::memory_order_relaxed);
+    m_submitCallbackCalls.store(0, std::memory_order_relaxed);
     m_queueHead.store(0, std::memory_order_relaxed);
     m_queueTail.store(0, std::memory_order_relaxed);
     m_nextSerial = 1;
@@ -239,8 +256,13 @@ void Capture::StartSnapshot(IDirect3DSurface9* sourceBackBuffer,
 
     // One immutable full-frame GPU snapshot. It stays alive until all stripes
     // from this exact snapshot have been scheduled and copied.
+    const std::uint64_t stretchStarted = QpcNow();
     const HRESULT copyHr = m_device->StretchRect(
         sourceBackBuffer, nullptr, job->snapshot, nullptr, D3DTEXF_NONE);
+    const std::uint64_t stretchEnded = QpcNow();
+    if (stretchEnded >= stretchStarted)
+        m_snapshotStretchTicks.fetch_add(stretchEnded - stretchStarted, std::memory_order_relaxed);
+    m_snapshotStretchCalls.fetch_add(1, std::memory_order_relaxed);
     if (Failed(copyHr)) {
         m_framesDropped.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -277,14 +299,25 @@ bool Capture::IssueStripe(FrameJob& job, UINT stripeIndex) noexcept {
     sourceRect.right = static_cast<LONG>(m_config.width);
     sourceRect.bottom = static_cast<LONG>(stripe.top + stripe.height);
 
-    const std::uint64_t started = QpcNow();
+    const std::uint64_t stretchStarted = QpcNow();
     HRESULT hr = m_device->StretchRect(job.snapshot, &sourceRect,
                                       stripe.gpu, nullptr, D3DTEXF_NONE);
-    if (SUCCEEDED(hr))
+    const std::uint64_t stretchEnded = QpcNow();
+    if (stretchEnded >= stretchStarted)
+        m_stripeStretchTicks.fetch_add(stretchEnded - stretchStarted, std::memory_order_relaxed);
+    m_stripeStretchCalls.fetch_add(1, std::memory_order_relaxed);
+
+    const std::uint64_t readbackStarted = QpcNow();
+    if (SUCCEEDED(hr)) {
         hr = m_device->GetRenderTargetData(stripe.gpu, stripe.system);
+        const std::uint64_t readbackEnded = QpcNow();
+        if (readbackEnded >= readbackStarted)
+            m_getRenderTargetDataTicks.fetch_add(readbackEnded - readbackStarted, std::memory_order_relaxed);
+        m_getRenderTargetDataCalls.fetch_add(1, std::memory_order_relaxed);
+    }
     const std::uint64_t ended = QpcNow();
-    if (ended >= started)
-        m_readbackCallTicks.fetch_add(ended - started, std::memory_order_relaxed);
+    if (ended >= stretchStarted)
+        m_readbackCallTicks.fetch_add(ended - stretchStarted, std::memory_order_relaxed);
 
     if (Failed(hr)) {
         job.dropping.store(true, std::memory_order_release);
@@ -349,7 +382,12 @@ void Capture::PollQueriesAndCopies() noexcept {
             Stripe& stripe = job.stripes[s];
 
             if (stripe.locked && stripe.copyDone.load(std::memory_order_acquire)) {
+                const std::uint64_t unlockStarted = QpcNow();
                 stripe.system->UnlockRect();
+                const std::uint64_t unlockEnded = QpcNow();
+                if (unlockEnded >= unlockStarted)
+                    m_unlockRectTicks.fetch_add(unlockEnded - unlockStarted, std::memory_order_relaxed);
+                m_unlockRectCalls.fetch_add(1, std::memory_order_relaxed);
                 stripe.locked = false;
                 stripe.done = true;
                 ++job.doneCount;
@@ -359,7 +397,12 @@ void Capture::PollQueriesAndCopies() noexcept {
             if (!stripe.issued || stripe.done || stripe.locked || stripe.noFence)
                 continue;
 
+            const std::uint64_t queryStarted = QpcNow();
             const HRESULT queryResult = stripe.query->GetData(nullptr, 0, 0);
+            const std::uint64_t queryEnded = QpcNow();
+            if (queryEnded >= queryStarted)
+                m_queryPollTicks.fetch_add(queryEnded - queryStarted, std::memory_order_relaxed);
+            m_queryPollCalls.fetch_add(1, std::memory_order_relaxed);
             if (queryResult == S_FALSE)
                 continue; // never flush/wait in Present
             if (FAILED(queryResult)) {
@@ -378,10 +421,21 @@ void Capture::PollQueriesAndCopies() noexcept {
             }
 
             D3DLOCKED_RECT locked{};
+            const std::uint64_t lockStarted = QpcNow();
             const HRESULT lockHr = stripe.system->LockRect(&locked, nullptr, D3DLOCK_READONLY);
+            const std::uint64_t lockEnded = QpcNow();
+            if (lockEnded >= lockStarted)
+                m_lockRectTicks.fetch_add(lockEnded - lockStarted, std::memory_order_relaxed);
+            m_lockRectCalls.fetch_add(1, std::memory_order_relaxed);
             if (Failed(lockHr) || !locked.pBits || locked.Pitch < static_cast<INT>(m_config.width * 4u)) {
-                if (SUCCEEDED(lockHr))
+                if (SUCCEEDED(lockHr)) {
+                    const std::uint64_t unlockStarted = QpcNow();
                     stripe.system->UnlockRect();
+                    const std::uint64_t unlockEnded = QpcNow();
+                    if (unlockEnded >= unlockStarted)
+                        m_unlockRectTicks.fetch_add(unlockEnded - unlockStarted, std::memory_order_relaxed);
+                    m_unlockRectCalls.fetch_add(1, std::memory_order_relaxed);
+                }
                 job.dropping.store(true, std::memory_order_release);
                 stripe.done = true;
                 ++job.doneCount;
@@ -399,7 +453,12 @@ void Capture::PollQueriesAndCopies() noexcept {
             task.pitch = locked.Pitch;
 
             if (!PushCopyTask(task)) {
+                const std::uint64_t unlockStarted = QpcNow();
                 stripe.system->UnlockRect();
+                const std::uint64_t unlockEnded = QpcNow();
+                if (unlockEnded >= unlockStarted)
+                    m_unlockRectTicks.fetch_add(unlockEnded - unlockStarted, std::memory_order_relaxed);
+                m_unlockRectCalls.fetch_add(1, std::memory_order_relaxed);
                 stripe.lockedRect = {};
                 stripe.done = true;
                 ++job.doneCount;
@@ -506,6 +565,7 @@ void Capture::CopyOne(const CopyTask& task) noexcept {
         return;
     }
 
+    const std::uint64_t copyStarted = QpcNow();
     FrameJob& job = *task.job;
     Stripe& stripe = *task.stripe;
     std::vector<std::uint8_t>& output = *job.pixelsPtr;
@@ -528,6 +588,10 @@ void Capture::CopyOne(const CopyTask& task) noexcept {
         job.readySerial.store(job.serial, std::memory_order_release);
 
     stripe.copyDone.store(true, std::memory_order_release);
+    const std::uint64_t copyEnded = QpcNow();
+    if (copyEnded >= copyStarted)
+        m_cpuCopyTicks.fetch_add(copyEnded - copyStarted, std::memory_order_relaxed);
+    m_cpuCopyCalls.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Capture::TrySubmitReadyFrames() noexcept {
@@ -546,9 +610,14 @@ void Capture::TrySubmitReadyFrames() noexcept {
 
         if (!expected->dropping.load(std::memory_order_acquire)) {
             const std::vector<std::uint8_t>& output = *expected->pixelsPtr;
+            const std::uint64_t submitStarted = QpcNow();
             const bool accepted = m_submit && m_submit(
                 m_user, output.data(), output.size(), m_config.width,
                 m_config.height, expected->pts100ns);
+            const std::uint64_t submitEnded = QpcNow();
+            if (submitEnded >= submitStarted)
+                m_submitCallbackTicks.fetch_add(submitEnded - submitStarted, std::memory_order_relaxed);
+            m_submitCallbackCalls.fetch_add(1, std::memory_order_relaxed);
             if (accepted)
                 m_framesSubmitted.fetch_add(1, std::memory_order_relaxed);
             else
@@ -603,8 +672,10 @@ void Capture::OnPresent(IDirect3DSurface9* sourceBackBuffer,
     RetireJobs();
 
     const std::uint64_t ended = QpcNow();
-    if (ended >= started)
+    if (ended >= started) {
+        m_presentWorkTicks.fetch_add(ended - started, std::memory_order_relaxed);
         AtomicMax(m_maxPresentWorkTicks, ended - started);
+    }
 }
 
 Stats Capture::GetStats() const noexcept {
@@ -619,6 +690,23 @@ Stats Capture::GetStats() const noexcept {
     s.copyQueueOverflows = m_copyQueueOverflows.load(std::memory_order_relaxed);
     s.readbackCallTicks = m_readbackCallTicks.load(std::memory_order_relaxed);
     s.maxPresentWorkTicks = m_maxPresentWorkTicks.load(std::memory_order_relaxed);
+    s.presentWorkTicks = m_presentWorkTicks.load(std::memory_order_relaxed);
+    s.snapshotStretchTicks = m_snapshotStretchTicks.load(std::memory_order_relaxed);
+    s.snapshotStretchCalls = m_snapshotStretchCalls.load(std::memory_order_relaxed);
+    s.stripeStretchTicks = m_stripeStretchTicks.load(std::memory_order_relaxed);
+    s.stripeStretchCalls = m_stripeStretchCalls.load(std::memory_order_relaxed);
+    s.getRenderTargetDataTicks = m_getRenderTargetDataTicks.load(std::memory_order_relaxed);
+    s.getRenderTargetDataCalls = m_getRenderTargetDataCalls.load(std::memory_order_relaxed);
+    s.queryPollTicks = m_queryPollTicks.load(std::memory_order_relaxed);
+    s.queryPollCalls = m_queryPollCalls.load(std::memory_order_relaxed);
+    s.lockRectTicks = m_lockRectTicks.load(std::memory_order_relaxed);
+    s.lockRectCalls = m_lockRectCalls.load(std::memory_order_relaxed);
+    s.unlockRectTicks = m_unlockRectTicks.load(std::memory_order_relaxed);
+    s.unlockRectCalls = m_unlockRectCalls.load(std::memory_order_relaxed);
+    s.cpuCopyTicks = m_cpuCopyTicks.load(std::memory_order_relaxed);
+    s.cpuCopyCalls = m_cpuCopyCalls.load(std::memory_order_relaxed);
+    s.submitCallbackTicks = m_submitCallbackTicks.load(std::memory_order_relaxed);
+    s.submitCallbackCalls = m_submitCallbackCalls.load(std::memory_order_relaxed);
     return s;
 }
 
