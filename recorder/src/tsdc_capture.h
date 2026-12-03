@@ -102,6 +102,7 @@ private:
         UINT doneCount = 0;        // game thread only
         std::atomic<UINT> completedMask{0};
         std::atomic<bool> submitted{false};
+        std::atomic<bool> readyToSubmit{false};
         std::atomic<bool> dropping{false};
         bool active = false;       // game thread only
         bool poisoned = false;     // retain resources if a transfer has no completion query
@@ -127,6 +128,7 @@ private:
     bool PopCopyTask(CopyTask& task) noexcept;
     void WorkerLoop() noexcept;
     void CopyOne(const CopyTask& task) noexcept;
+    void TrySubmitReadyFrames() noexcept; // worker thread; serializes encoder PTS
     void UpdatePresentAverage(std::uint64_t now) noexcept;
     std::uint64_t QpcNow() const noexcept;
 
@@ -153,6 +155,7 @@ private:
     std::uint64_t m_lastPresentTicks = 0;
     double m_averagePresentTicks = 0.0;
     std::uint64_t m_nextSerial = 1;
+    std::uint64_t m_nextSubmitSerial = 1; // worker-thread only
     UINT m_dispatchCursor = 0;
     bool m_initialized = false;
 
