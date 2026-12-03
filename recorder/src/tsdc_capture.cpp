@@ -194,7 +194,7 @@ void Capture::ReleaseResources() noexcept {
         job.issuedCount = job.doneCount = 0;
         job.completedMask.store(0, std::memory_order_relaxed);
         job.submitted.store(false, std::memory_order_relaxed);
-        job.readyToSubmit.store(false, std::memory_order_relaxed);
+        job.readySerial.store(0, std::memory_order_relaxed);
         job.dropping.store(false, std::memory_order_relaxed);
         job.pixelsPtr = nullptr;
         m_frameStorage[j].clear();
@@ -252,7 +252,7 @@ void Capture::StartSnapshot(IDirect3DSurface9* sourceBackBuffer,
     job->doneCount = 0;
     job->completedMask.store(0, std::memory_order_relaxed);
     job->submitted.store(false, std::memory_order_relaxed);
-    job->readyToSubmit.store(false, std::memory_order_relaxed);
+    job->readySerial.store(0, std::memory_order_relaxed);
     job->dropping.store(false, std::memory_order_relaxed);
     for (UINT s = 0; s < m_config.stripes; ++s) {
         Stripe& stripe = job->stripes[s];
@@ -312,6 +312,9 @@ bool Capture::IssueStripe(FrameJob& job, UINT stripeIndex) noexcept {
         // snapshot or staging resources while the GPU might still reference them.
         job.dropping.store(true, std::memory_order_release);
         job.poisoned = true;
+        job.readySerial.store(job.serial, std::memory_order_release);
+        SetEvent(m_wakeEvent);
+        m_framesDropped.fetch_add(1, std::memory_order_relaxed);
         stripe.issued = true;
         stripe.noFence = true;
         ++job.issuedCount;
@@ -412,7 +415,7 @@ void Capture::PollQueriesAndCopies() noexcept {
             job.doneCount == m_config.stripes && job.issuedCount == m_config.stripes) {
             // Publish even dropped jobs to the ordered worker so later PTS values
             // cannot pass an earlier frame that has been discarded.
-            job.readyToSubmit.store(true, std::memory_order_release);
+            job.readySerial.store(job.serial, std::memory_order_release);
             SetEvent(m_wakeEvent);
         }
     }
@@ -522,7 +525,7 @@ void Capture::CopyOne(const CopyTask& task) noexcept {
     const UINT allMask = (1u << m_config.stripes) - 1u;
 
     if (completed == allMask)
-        job.readyToSubmit.store(true, std::memory_order_release);
+        job.readySerial.store(job.serial, std::memory_order_release);
 
     stripe.copyDone.store(true, std::memory_order_release);
 }
@@ -532,8 +535,8 @@ void Capture::TrySubmitReadyFrames() noexcept {
         FrameJob* expected = nullptr;
         for (UINT j = 0; j < kMaxJobs; ++j) {
             FrameJob& candidate = m_jobs[j];
-            if (candidate.readyToSubmit.load(std::memory_order_acquire) &&
-                candidate.serial == m_nextSubmitSerial) {
+            const std::uint64_t ready = candidate.readySerial.load(std::memory_order_acquire);
+            if (ready != 0 && ready == m_nextSubmitSerial) {
                 expected = &candidate;
                 break;
             }
