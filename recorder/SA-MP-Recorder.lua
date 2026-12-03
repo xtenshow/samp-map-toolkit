@@ -108,7 +108,7 @@ imgui.OnFrame(
             local tsdcActive = recorder.Recorder_IsTSDC() ~= 0
             imgui.Text(u8'Capture path: ' .. (tsdcActive and 'TSDC Deferred' or 'Compatibility'))
             if tsdcActive then
-                imgui.Text(u8'M​​ax Present work: ' .. tostring(recorder.Recorder_GetTSDCMaxPresentUs()) .. ' us')
+                imgui.Text(u8'Max Present work: ' .. tostring(recorder.Recorder_GetTSDCMaxPresentUs()) .. ' us')
                 imgui.Text(u8'Avg stripe transfer: ' .. tostring(recorder.Recorder_GetTSDCReadbackAvgUs()) .. ' us')
             end
             if imgui.Button(paused and u8'RESUME' or u8'PAUSE', imgui.ImVec2(120, 34)) then
