@@ -51,6 +51,23 @@ struct Stats {
     std::uint64_t copyQueueOverflows = 0;
     std::uint64_t readbackCallTicks = 0;
     std::uint64_t maxPresentWorkTicks = 0;
+    std::uint64_t presentWorkTicks = 0;
+    std::uint64_t snapshotStretchTicks = 0;
+    std::uint64_t snapshotStretchCalls = 0;
+    std::uint64_t stripeStretchTicks = 0;
+    std::uint64_t stripeStretchCalls = 0;
+    std::uint64_t getRenderTargetDataTicks = 0;
+    std::uint64_t getRenderTargetDataCalls = 0;
+    std::uint64_t queryPollTicks = 0;
+    std::uint64_t queryPollCalls = 0;
+    std::uint64_t lockRectTicks = 0;
+    std::uint64_t lockRectCalls = 0;
+    std::uint64_t unlockRectTicks = 0;
+    std::uint64_t unlockRectCalls = 0;
+    std::uint64_t cpuCopyTicks = 0;
+    std::uint64_t cpuCopyCalls = 0;
+    std::uint64_t submitCallbackTicks = 0;
+    std::uint64_t submitCallbackCalls = 0;
 };
 
 class Capture final {
@@ -176,6 +193,23 @@ private:
     std::atomic<std::uint64_t> m_copyQueueOverflows{0};
     std::atomic<std::uint64_t> m_readbackCallTicks{0};
     std::atomic<std::uint64_t> m_maxPresentWorkTicks{0};
+    std::atomic<std::uint64_t> m_presentWorkTicks{0};
+    std::atomic<std::uint64_t> m_snapshotStretchTicks{0};
+    std::atomic<std::uint64_t> m_snapshotStretchCalls{0};
+    std::atomic<std::uint64_t> m_stripeStretchTicks{0};
+    std::atomic<std::uint64_t> m_stripeStretchCalls{0};
+    std::atomic<std::uint64_t> m_getRenderTargetDataTicks{0};
+    std::atomic<std::uint64_t> m_getRenderTargetDataCalls{0};
+    std::atomic<std::uint64_t> m_queryPollTicks{0};
+    std::atomic<std::uint64_t> m_queryPollCalls{0};
+    std::atomic<std::uint64_t> m_lockRectTicks{0};
+    std::atomic<std::uint64_t> m_lockRectCalls{0};
+    std::atomic<std::uint64_t> m_unlockRectTicks{0};
+    std::atomic<std::uint64_t> m_unlockRectCalls{0};
+    std::atomic<std::uint64_t> m_cpuCopyTicks{0};
+    std::atomic<std::uint64_t> m_cpuCopyCalls{0};
+    std::atomic<std::uint64_t> m_submitCallbackTicks{0};
+    std::atomic<std::uint64_t> m_submitCallbackCalls{0};
 };
 
 } // namespace tsdc
