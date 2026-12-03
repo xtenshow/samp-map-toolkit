@@ -96,13 +96,13 @@ private:
         IDirect3DSurface9* snapshot = nullptr;
         Stripe stripes[kMaxStripes];
         std::vector<std::uint8_t>* pixelsPtr = nullptr; // points to storage owned by this job
-        std::uint64_t serial = 0;
+        std::uint64_t serial = 0; // written by Present thread before publishing readySerial
         std::int64_t pts100ns = 0;
         UINT issuedCount = 0;      // game thread only
         UINT doneCount = 0;        // game thread only
         std::atomic<UINT> completedMask{0};
         std::atomic<bool> submitted{false};
-        std::atomic<bool> readyToSubmit{false};
+        std::atomic<std::uint64_t> readySerial{0};
         std::atomic<bool> dropping{false};
         bool active = false;       // game thread only
         bool poisoned = false;     // retain resources if a transfer has no completion query
