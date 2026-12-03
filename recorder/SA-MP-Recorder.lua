@@ -99,6 +99,7 @@ imgui.OnFrame(
         imgui.Combo(u8'Frame rate', fpsIndex, fpsNames, 5)
         imgui.SliderInt(u8'Video bitrate (Kbps)', bitrate, 300, 12000)
         imgui.Checkbox(u8'Record system audio', audioEnabled)
+        imgui.TextDisabled(u8'Performance profile CSV is saved beside the MP4.')
         imgui.Separator()
 
         if recording then
