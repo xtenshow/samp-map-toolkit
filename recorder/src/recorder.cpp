@@ -796,14 +796,14 @@ static void WriterMain() {
                     } else {
                         packet = std::move(g_videoQueue.front()); g_videoQueue.pop_front(); --g_videoQueued;
                     }
+                    havePacket = true;
                 } else if (!g_audioQueue.empty()) {
                     packet = std::move(g_audioQueue.front()); g_audioQueue.pop_front();
+                    havePacket = true;
                 } else if (!g_videoQueue.empty()) {
                     packet = std::move(g_videoQueue.front()); g_videoQueue.pop_front(); --g_videoQueued;
+                    havePacket = true;
                 }
-                havePacket = packet.kind == PacketKind::Video
-                    ? (!packet.bytes.empty() && packet.duration > 0)
-                    : (!packet.bytes.empty() && packet.duration > 0);
             }
             g_queueCv.notify_all();
 
