@@ -57,6 +57,21 @@ bool Capture::Initialize(IDirect3DDevice9* device,
     m_submit = submit;
     m_user = user;
     m_device = device;
+    // A re-initialization after Reset starts a fresh diagnostic/session epoch.
+    m_presentCalls.store(0, std::memory_order_relaxed);
+    m_snapshots.store(0, std::memory_order_relaxed);
+    m_stripesIssued.store(0, std::memory_order_relaxed);
+    m_framesSubmitted.store(0, std::memory_order_relaxed);
+    m_framesDropped.store(0, std::memory_order_relaxed);
+    m_queryErrors.store(0, std::memory_order_relaxed);
+    m_lockErrors.store(0, std::memory_order_relaxed);
+    m_copyQueueOverflows.store(0, std::memory_order_relaxed);
+    m_readbackCallTicks.store(0, std::memory_order_relaxed);
+    m_maxPresentWorkTicks.store(0, std::memory_order_relaxed);
+    m_queueHead.store(0, std::memory_order_relaxed);
+    m_queueTail.store(0, std::memory_order_relaxed);
+    m_nextSerial = 1;
+    m_dispatchCursor = 0;
     m_device->AddRef();
     m_captureIntervalTicks = m_qpcFrequency / m_config.fps;
     if (m_captureIntervalTicks == 0)
