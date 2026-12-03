@@ -117,7 +117,7 @@ imgui.OnFrame(
             imgui.SameLine()
             if imgui.Button(u8'SAVE & STOP', imgui.ImVec2(140, 34)) then
                 recorder.Recorder_Stop()
-                chat('Stop requested. Finalizing the MP4...')
+                chat('Stop handled. Check the Recordings folder.')
             end
         else
             if imgui.Button(u8'S T A R T   R E C O R D I N G', imgui.ImVec2(-1, 38)) then
