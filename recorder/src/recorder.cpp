@@ -344,7 +344,7 @@ static void WriteProfileHeader(FILE* file) {
         "elapsed_s,present_calls,present_interval_avg_us,present_interval_max_us,present_fps_avg,"
         "capture_hook_avg_us,capture_hook_max_us,game_present_avg_us,game_present_max_us,"
         "tsdc_present_avg_us,tsdc_present_max_us,snapshot_stretch_avg_us,stripe_stretch_avg_us,"
-        "getrendertargetdata_avg_us,query_getdata_avg_us,lockrect_avg_us,unlockrect_avg_us,"
+        "getrendertargetdata_avg_us,query_getdata_avg_us,query_fence_latency_avg_us,lockrect_avg_us,unlockrect_avg_us,"
         "cpu_copy_avg_us,submit_callback_avg_us,legacy_stretch_avg_us,legacy_readback_avg_us,"
         "legacy_lockrect_avg_us,legacy_cpu_copy_avg_us,make_sample_avg_us,write_sample_avg_us,"
         "finalize_ms,audio_queue_wait_avg_us,video_queue_depth,audio_queue_depth,"
@@ -373,7 +373,7 @@ static void WriteProfileRow(FILE* file) {
         g_profileFinalize.count.load(std::memory_order_relaxed)) / 1000.0;
     std::fprintf(file,
         "%.3f,%llu,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,"
-        "%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,"
+        "%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,"
         "%.3f,%.3f,%.3f,%.3f,%u,%u,%u,%u,%u,%u,%llu,%llu\n",
         elapsed,
         static_cast<unsigned long long>(pCount),
@@ -390,6 +390,7 @@ static void WriteProfileRow(FILE* file) {
         AverageUs(t.stripeStretchTicks, t.stripeStretchCalls),
         AverageUs(t.getRenderTargetDataTicks, t.getRenderTargetDataCalls),
         AverageUs(t.queryPollTicks, t.queryPollCalls),
+        AverageUs(t.queryReadyLatencyTicks, t.queryReadyLatencyCalls),
         AverageUs(t.lockRectTicks, t.lockRectCalls),
         AverageUs(t.unlockRectTicks, t.unlockRectCalls),
         AverageUs(t.cpuCopyTicks, t.cpuCopyCalls),
