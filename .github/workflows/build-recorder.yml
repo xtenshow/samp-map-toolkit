@@ -1,4 +1,4 @@
-name: Build SA-MP Recorder v3 (Win32)
+name: Build Tensho Recorder v3.1 (Win32)
 on:
   push:
     branches: [samp-recorder-build]
@@ -16,32 +16,12 @@ concurrency:
 
 jobs:
   build:
-    name: Compile v3 in-game ASI and package
+    name: Compile Tensho in-game ASI and package
     runs-on: windows-2022
     timeout-minutes: 30
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
-
-      - name: Restore v3 source snapshot
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $partsRoot = 'recorder/.v3snapshot'
-          $parts = @(Get-ChildItem -LiteralPath $partsRoot -Filter 'part*.txt' | Sort-Object Name)
-          if ($parts.Count -ne 14) { throw "Expected 14 v3 snapshot parts; found $($parts.Count)." }
-          $encoded = ($parts | ForEach-Object { [System.IO.File]::ReadAllText($_.FullName) }) -join ''
-          if ($encoded.Length -ne 44288) { throw "Unexpected snapshot base64 length: $($encoded.Length)." }
-          $archive = Join-Path $env:RUNNER_TEMP 'sa-mp-recorder-v3.zip'
-          [System.IO.File]::WriteAllBytes($archive, [Convert]::FromBase64String($encoded))
-          $extractRoot = Join-Path $env:RUNNER_TEMP 'sa-mp-recorder-v3'
-          if (Test-Path -LiteralPath $extractRoot) { Remove-Item -LiteralPath $extractRoot -Recurse -Force }
-          Expand-Archive -LiteralPath $archive -DestinationPath $extractRoot -Force
-          $sourceRoot = Join-Path $extractRoot 'recorder'
-          if (-not (Test-Path -LiteralPath (Join-Path $sourceRoot 'CMakeLists.txt'))) { throw 'The v3 archive has no recorder/CMakeLists.txt.' }
-          Copy-Item -Path (Join-Path $sourceRoot '*') -Destination 'recorder' -Recurse -Force
-          if (-not (Select-String -Path 'recorder/src/recorder.cpp' -Pattern 'Recorder_SetUseTSDC' -Quiet)) { throw 'Restored source does not contain the v3 TSDC toggle export.' }
-          Write-Host 'Restored v3 source snapshot.'
 
       - name: Configure x86 MSVC environment
         uses: ilammy/msvc-dev-cmd@v1
@@ -66,6 +46,7 @@ jobs:
           foreach ($name in 'Recorder_Start','Recorder_Stop','Recorder_Pause','Recorder_IsReady','Recorder_IsRecording','Recorder_IsPaused','Recorder_GetDropped','Recorder_GetWritten','Recorder_IsTSDC','Recorder_SetUseTSDC','Recorder_GetTSDCMaxPresentUs','Recorder_GetTSDCReadbackAvgUs','Recorder_GetElapsedMs','Recorder_GetLastError') {
             if ($exports -notmatch [regex]::Escape($name)) { throw "Missing export: $name" }
           }
+          if (Select-String -Path 'recorder/src/recorder.cpp' -Pattern '\.profile\.csv|WriteProfileHeader|WriteProfileRow' -Quiet) { throw 'Profiler CSV output must not be present in the release build.' }
           Write-Host 'ASI check passed: x86 + all exports present.'
 
       - name: Assemble install package
@@ -80,13 +61,13 @@ jobs:
           Copy-Item -LiteralPath 'recorder/README_FA.md' -Destination 'recorder/package/README_FA.md' -Force
           Copy-Item -LiteralPath 'recorder/LICENSE' -Destination 'recorder/package/MinHook-LICENSE.txt' -Force
           New-Item -ItemType Directory -Path 'recorder/dist' -Force | Out-Null
-          Compress-Archive -Path 'recorder/package/*' -DestinationPath 'recorder/dist/SA-MP-Recorder-v3-TestBuild-Win32.zip' -Force
+          Compress-Archive -Path 'recorder/package/*' -DestinationPath 'recorder/dist/SA-MP-Recorder-v3.1-Tensho-Win32.zip' -Force
           Get-ChildItem -Path 'recorder/package' -Recurse | Format-Table FullName, Length
 
       - name: Upload installable package
         uses: actions/upload-artifact@v4
         with:
-          name: SA-MP-Recorder-v3-TestBuild-Win32
-          path: recorder/dist/SA-MP-Recorder-v3-TestBuild-Win32.zip
+          name: SA-MP-Recorder-v3.1-Tensho-Win32
+          path: recorder/dist/SA-MP-Recorder-v3.1-Tensho-Win32.zip
           if-no-files-found: error
           retention-days: 30

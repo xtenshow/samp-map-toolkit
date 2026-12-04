@@ -40,6 +40,23 @@ using SubmitFrameFn = bool (__stdcall *)(
     UINT height,
     std::int64_t pts100ns);
 
+// Zero-copy variant. The callback receives the TSDC frame buffer and must
+// either swap it with an equally sized spare buffer (and return true) or leave
+// it untouched (and return false = frame dropped). It runs on the copy thread,
+// must not call D3D9, and must never block the game thread.
+using SubmitFrameSwapFn = bool (__stdcall *)(
+    void* user,
+    std::vector<std::uint8_t>& frame,
+    UINT width,
+    UINT height,
+    std::int64_t pts100ns);
+
+struct InitFailure {
+    UINT step = 0;     // 0 = none. See CreateResources()/Initialize() for the step ids.
+    HRESULT hr = 0;
+    UINT format = 0;   // backbuffer D3DFORMAT seen during the failing initialization
+};
+
 struct Stats {
     std::uint64_t presentCalls = 0;
     std::uint64_t snapshots = 0;
@@ -60,8 +77,6 @@ struct Stats {
     std::uint64_t getRenderTargetDataCalls = 0;
     std::uint64_t queryPollTicks = 0;
     std::uint64_t queryPollCalls = 0;
-    std::uint64_t queryReadyLatencyTicks = 0;
-    std::uint64_t queryReadyLatencyCalls = 0;
     std::uint64_t lockRectTicks = 0;
     std::uint64_t lockRectCalls = 0;
     std::uint64_t unlockRectTicks = 0;
@@ -86,17 +101,29 @@ public:
                     SubmitFrameFn submit,
                     void* user) noexcept;
 
+    // Optional: call before Initialize(). When set, frames are handed over by
+    // buffer swap (no extra full-frame copy / allocation). Cleared by Shutdown().
+    void SetSwapSubmit(SubmitFrameSwapFn submit) noexcept { m_submitSwap = submit; }
+
     // Call once per Present on the same thread used for Initialize().
     // sourceBackBuffer is borrowed for this call only. pts100ns must use the
     // same media timeline as the encoder (100-nanosecond units).
     void OnPresent(IDirect3DSurface9* sourceBackBuffer,
                    std::int64_t pts100ns) noexcept;
 
+    // Drain all snapshots already accepted by TSDC. No new snapshots are created;
+    // outstanding stripes are issued, GPU event queries are flushed/polled, and
+    // completed readbacks are copied/submitted before the worker is stopped.
+    // Must be called on the D3D9 device-owning thread.
+    bool Drain(DWORD timeoutMs = 2500) noexcept;
+
     // Call on the device-owning thread before device reset or shutdown.
-    // Drains CPU copy tasks, unlocks system-memory surfaces, and releases D3D9 resources.
-    void Shutdown() noexcept;
+    // Performs a bounded Drain(), joins the CPU copy worker, then releases D3D9 resources.
+    // Returns false only when the bounded GPU drain timed out (remaining frames are dropped).
+    bool Shutdown(DWORD drainTimeoutMs = 2500) noexcept;
 
     Stats GetStats() const noexcept;
+    InitFailure GetInitFailure() const noexcept { return m_initFailure; }
     bool IsInitialized() const noexcept { return m_initialized; }
 
 private:
@@ -114,7 +141,6 @@ private:
         bool locked = false;       // game thread only
         bool done = false;         // game thread only
         bool noFence = false;      // query Issue failed after a GPU copy was queued
-        std::uint64_t queryIssuedAtTicks = 0; // game thread only
         std::atomic<bool> copyDone{false};
         D3DLOCKED_RECT lockedRect{}; // owned/locked by game thread; bytes read by worker
     };
@@ -163,6 +189,8 @@ private:
     IDirect3DDevice9* m_device = nullptr;
     Config m_config{};
     SubmitFrameFn m_submit = nullptr;
+    SubmitFrameSwapFn m_submitSwap = nullptr;
+    InitFailure m_initFailure{};
     void* m_user = nullptr;
     D3DFORMAT m_format = D3DFMT_UNKNOWN;
     FrameJob m_jobs[kMaxJobs];
@@ -185,6 +213,7 @@ private:
     std::uint64_t m_nextSubmitSerial = 1; // worker-thread only
     UINT m_dispatchCursor = 0;
     bool m_initialized = false;
+    bool m_draining = false;       // device-owner thread only
 
     std::atomic<std::uint64_t> m_presentCalls{0};
     std::atomic<std::uint64_t> m_snapshots{0};
@@ -205,8 +234,6 @@ private:
     std::atomic<std::uint64_t> m_getRenderTargetDataCalls{0};
     std::atomic<std::uint64_t> m_queryPollTicks{0};
     std::atomic<std::uint64_t> m_queryPollCalls{0};
-    std::atomic<std::uint64_t> m_queryReadyLatencyTicks{0};
-    std::atomic<std::uint64_t> m_queryReadyLatencyCalls{0};
     std::atomic<std::uint64_t> m_lockRectTicks{0};
     std::atomic<std::uint64_t> m_lockRectCalls{0};
     std::atomic<std::uint64_t> m_unlockRectTicks{0};

@@ -29,10 +29,14 @@ Capture::Capture() noexcept {
 }
 
 Capture::~Capture() {
-    // The integration must call Shutdown() from the D3D9-owning thread.
-    // This fallback is best-effort only; normal teardown should call it explicitly.
-    if (m_initialized)
-        Shutdown();
+    // Shutdown() must be called explicitly on the device-owning thread.
+    // This destructor may run under the loader lock (DLL unload / process exit),
+    // so it must not join threads or touch D3D9. It only asks the worker to stop.
+    if (m_initialized) {
+        m_stopWorker.store(true, std::memory_order_release);
+        if (m_wakeEvent)
+            SetEvent(m_wakeEvent);
+    }
 }
 
 std::uint64_t Capture::QpcNow() const noexcept {
@@ -45,9 +49,11 @@ bool Capture::Initialize(IDirect3DDevice9* device,
                          const Config& config,
                          SubmitFrameFn submit,
                          void* user) noexcept {
+    m_initFailure = InitFailure{};
     if (m_initialized || !device || !submit || config.width == 0 || config.height == 0 ||
         config.fps == 0 || config.fps > 240 ||
         config.width > 7680 || config.height > 4320) {
+        m_initFailure.step = 10;
         return false;
     }
 
@@ -77,8 +83,6 @@ bool Capture::Initialize(IDirect3DDevice9* device,
     m_getRenderTargetDataCalls.store(0, std::memory_order_relaxed);
     m_queryPollTicks.store(0, std::memory_order_relaxed);
     m_queryPollCalls.store(0, std::memory_order_relaxed);
-    m_queryReadyLatencyTicks.store(0, std::memory_order_relaxed);
-    m_queryReadyLatencyCalls.store(0, std::memory_order_relaxed);
     m_lockRectTicks.store(0, std::memory_order_relaxed);
     m_lockRectCalls.store(0, std::memory_order_relaxed);
     m_unlockRectTicks.store(0, std::memory_order_relaxed);
@@ -92,6 +96,7 @@ bool Capture::Initialize(IDirect3DDevice9* device,
     m_nextSerial = 1;
     m_nextSubmitSerial = 1;
     m_dispatchCursor = 0;
+    m_draining = false;
     m_device->AddRef();
     m_captureIntervalTicks = m_qpcFrequency / m_config.fps;
     if (m_captureIntervalTicks == 0)
@@ -104,6 +109,7 @@ bool Capture::Initialize(IDirect3DDevice9* device,
 
     m_wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!m_wakeEvent) {
+        m_initFailure = {9, 0, 0};
         Shutdown();
         return false;
     }
@@ -115,6 +121,7 @@ bool Capture::Initialize(IDirect3DDevice9* device,
             return 0;
         }, this, 0, &m_workerThreadId);
     if (!m_workerThread) {
+        m_initFailure = {9, 0, 1};
         Shutdown();
         return false;
     }
@@ -130,19 +137,22 @@ bool Capture::Initialize(IDirect3DDevice9* device,
 bool Capture::CreateResources() noexcept {
     // Read the real swap-chain backbuffer format (display mode can differ in windowed mode).
     IDirect3DSurface9* backBuffer = nullptr;
-    if (Failed(m_device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer)))
-        return false;
+    {
+        const HRESULT bbHr = m_device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer);
+        if (Failed(bbHr)) { m_initFailure = {1, bbHr, 0}; return false; }
+    }
     D3DSURFACE_DESC backBufferDesc{};
     const HRESULT descHr = backBuffer->GetDesc(&backBufferDesc);
     backBuffer->Release();
-    if (Failed(descHr))
-        return false;
+    if (Failed(descHr)) { m_initFailure = {2, descHr, 0}; return false; }
 
     // GTA SA/SA-MP commonly uses X8R8G8B8. A8R8G8B8 is also supported.
     // Keep the actual backbuffer format to avoid format conversion during capture.
     m_format = backBufferDesc.Format;
-    if (m_format != D3DFMT_X8R8G8B8 && m_format != D3DFMT_A8R8G8B8)
+    if (m_format != D3DFMT_X8R8G8B8 && m_format != D3DFMT_A8R8G8B8) {
+        m_initFailure = {3, 0, static_cast<UINT>(m_format)};
         return false;
+    }
 
     const UINT stripeCount = m_config.stripes;
     for (UINT j = 0; j < kMaxJobs; ++j) {
@@ -154,14 +164,16 @@ bool Capture::CreateResources() noexcept {
                 return false;
             m_frameStorage[j].resize(static_cast<std::size_t>(frameBytes));
         } catch (...) {
+            m_initFailure = {8, 0, static_cast<UINT>(m_format)};
             return false;
         }
         job.pixelsPtr = &m_frameStorage[j];
 
-        if (Failed(m_device->CreateRenderTarget(
+        {
+            const HRESULT hr = m_device->CreateRenderTarget(
                 m_config.width, m_config.height, m_format,
-                D3DMULTISAMPLE_NONE, 0, FALSE, &job.snapshot, nullptr))) {
-            return false;
+                D3DMULTISAMPLE_NONE, 0, FALSE, &job.snapshot, nullptr);
+            if (Failed(hr)) { m_initFailure = {4, hr, static_cast<UINT>(m_format)}; return false; }
         }
 
         for (UINT s = 0; s < stripeCount; ++s) {
@@ -172,18 +184,21 @@ bool Capture::CreateResources() noexcept {
             if (stripe.height == 0)
                 return false;
 
-            if (Failed(m_device->CreateRenderTarget(
+            {
+                const HRESULT hr = m_device->CreateRenderTarget(
                     m_config.width, stripe.height, m_format,
-                    D3DMULTISAMPLE_NONE, 0, FALSE, &stripe.gpu, nullptr))) {
-                return false;
+                    D3DMULTISAMPLE_NONE, 0, FALSE, &stripe.gpu, nullptr);
+                if (Failed(hr)) { m_initFailure = {5, hr, static_cast<UINT>(m_format)}; return false; }
             }
-            if (Failed(m_device->CreateOffscreenPlainSurface(
+            {
+                const HRESULT hr = m_device->CreateOffscreenPlainSurface(
                     m_config.width, stripe.height, m_format,
-                    D3DPOOL_SYSTEMMEM, &stripe.system, nullptr))) {
-                return false;
+                    D3DPOOL_SYSTEMMEM, &stripe.system, nullptr);
+                if (Failed(hr)) { m_initFailure = {6, hr, static_cast<UINT>(m_format)}; return false; }
             }
-            if (Failed(m_device->CreateQuery(D3DQUERYTYPE_EVENT, &stripe.query))) {
-                return false;
+            {
+                const HRESULT hr = m_device->CreateQuery(D3DQUERYTYPE_EVENT, &stripe.query);
+                if (Failed(hr)) { m_initFailure = {7, hr, static_cast<UINT>(m_format)}; return false; }
             }
         }
     }
@@ -259,8 +274,17 @@ void Capture::StartSnapshot(IDirect3DSurface9* sourceBackBuffer,
     // One immutable full-frame GPU snapshot. It stays alive until all stripes
     // from this exact snapshot have been scheduled and copied.
     const std::uint64_t stretchStarted = QpcNow();
-    const HRESULT copyHr = m_device->StretchRect(
-        sourceBackBuffer, nullptr, job->snapshot, nullptr, D3DTEXF_NONE);
+    // Scaling on the GPU: use linear filtering when the snapshot is smaller/larger
+    // than the backbuffer; a 1:1 copy needs no filter.
+    const bool sameSize = sourceDesc.Width == m_config.width &&
+                          sourceDesc.Height == m_config.height;
+    HRESULT copyHr = m_device->StretchRect(
+        sourceBackBuffer, nullptr, job->snapshot, nullptr,
+        sameSize ? D3DTEXF_NONE : D3DTEXF_LINEAR);
+    if (Failed(copyHr) && !sameSize) {
+        copyHr = m_device->StretchRect(
+            sourceBackBuffer, nullptr, job->snapshot, nullptr, D3DTEXF_POINT);
+    }
     const std::uint64_t stretchEnded = QpcNow();
     if (stretchEnded >= stretchStarted)
         m_snapshotStretchTicks.fetch_add(stretchEnded - stretchStarted, std::memory_order_relaxed);
@@ -284,13 +308,21 @@ void Capture::StartSnapshot(IDirect3DSurface9* sourceBackBuffer,
         stripe.locked = false;
         stripe.done = false;
         stripe.noFence = false;
-        stripe.queryIssuedAtTicks = 0;
         stripe.copyDone.store(false, std::memory_order_relaxed);
         stripe.lockedRect = {};
     }
     job->poisoned = false;
     job->active = true;
-    m_lastCaptureTicks = QpcNow();
+    {
+        // Accumulate on the ideal grid so the real capture rate does not drift
+        // below the requested FPS; resync if we fell more than two frames behind.
+        const std::uint64_t now = QpcNow();
+        if (m_lastCaptureTicks == 0 ||
+            now > m_lastCaptureTicks + 2u * m_captureIntervalTicks)
+            m_lastCaptureTicks = now;
+        else
+            m_lastCaptureTicks += m_captureIntervalTicks;
+    }
     m_snapshots.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -358,7 +390,6 @@ bool Capture::IssueStripe(FrameJob& job, UINT stripeIndex) noexcept {
     }
 
     stripe.issued = true;
-    stripe.queryIssuedAtTicks = QpcNow();
     ++job.issuedCount;
     m_stripesIssued.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -409,14 +440,6 @@ void Capture::PollQueriesAndCopies() noexcept {
             m_queryPollCalls.fetch_add(1, std::memory_order_relaxed);
             if (queryResult == S_FALSE)
                 continue; // never flush/wait in Present
-            if (SUCCEEDED(queryResult) && stripe.queryIssuedAtTicks != 0) {
-                const std::uint64_t readyAt = QpcNow();
-                if (readyAt >= stripe.queryIssuedAtTicks)
-                    m_queryReadyLatencyTicks.fetch_add(
-                        readyAt - stripe.queryIssuedAtTicks, std::memory_order_relaxed);
-                m_queryReadyLatencyCalls.fetch_add(1, std::memory_order_relaxed);
-                stripe.queryIssuedAtTicks = 0;
-            }
             if (FAILED(queryResult)) {
                 job.dropping.store(true, std::memory_order_release);
                 stripe.done = true;
@@ -584,6 +607,12 @@ void Capture::CopyOne(const CopyTask& task) noexcept {
     const std::size_t rowBytes = static_cast<std::size_t>(m_config.width) * 4u;
     const auto* source = task.source;
 
+    if (output.size() < rowBytes * static_cast<std::size_t>(m_config.height)) {
+        job.dropping.store(true, std::memory_order_release);
+        stripe.copyDone.store(true, std::memory_order_release);
+        return;
+    }
+
     for (UINT y = 0; y < stripe.height; ++y) {
         const std::size_t destinationOffset =
             (static_cast<std::size_t>(stripe.top + y) * m_config.width) * 4u;
@@ -621,11 +650,17 @@ void Capture::TrySubmitReadyFrames() noexcept {
             return;
 
         if (!expected->dropping.load(std::memory_order_acquire)) {
-            const std::vector<std::uint8_t>& output = *expected->pixelsPtr;
+            std::vector<std::uint8_t>& output = *expected->pixelsPtr;
             const std::uint64_t submitStarted = QpcNow();
-            const bool accepted = m_submit && m_submit(
-                m_user, output.data(), output.size(), m_config.width,
-                m_config.height, expected->pts100ns);
+            bool accepted = false;
+            if (m_submitSwap) {
+                accepted = m_submitSwap(m_user, output, m_config.width,
+                                        m_config.height, expected->pts100ns);
+            } else if (m_submit) {
+                accepted = m_submit(m_user, output.data(), output.size(),
+                                    m_config.width, m_config.height,
+                                    expected->pts100ns);
+            }
             const std::uint64_t submitEnded = QpcNow();
             if (submitEnded >= submitStarted)
                 m_submitCallbackTicks.fetch_add(submitEnded - submitStarted, std::memory_order_relaxed);
@@ -666,7 +701,7 @@ void Capture::WorkerLoop() noexcept {
 
 void Capture::OnPresent(IDirect3DSurface9* sourceBackBuffer,
                         std::int64_t pts100ns) noexcept {
-    if (!m_initialized || !sourceBackBuffer)
+    if (!m_initialized || m_draining || !sourceBackBuffer)
         return;
 
     const std::uint64_t started = QpcNow();
@@ -676,7 +711,8 @@ void Capture::OnPresent(IDirect3DSurface9* sourceBackBuffer,
     PollQueriesAndCopies();
     RetireJobs();
 
-    if (m_lastCaptureTicks == 0 || started - m_lastCaptureTicks >= m_captureIntervalTicks)
+    if (m_lastCaptureTicks == 0 ||
+        started >= m_lastCaptureTicks + m_captureIntervalTicks)
         StartSnapshot(sourceBackBuffer, pts100ns);
 
     IssueStripeBudget();
@@ -711,8 +747,6 @@ Stats Capture::GetStats() const noexcept {
     s.getRenderTargetDataCalls = m_getRenderTargetDataCalls.load(std::memory_order_relaxed);
     s.queryPollTicks = m_queryPollTicks.load(std::memory_order_relaxed);
     s.queryPollCalls = m_queryPollCalls.load(std::memory_order_relaxed);
-    s.queryReadyLatencyTicks = m_queryReadyLatencyTicks.load(std::memory_order_relaxed);
-    s.queryReadyLatencyCalls = m_queryReadyLatencyCalls.load(std::memory_order_relaxed);
     s.lockRectTicks = m_lockRectTicks.load(std::memory_order_relaxed);
     s.lockRectCalls = m_lockRectCalls.load(std::memory_order_relaxed);
     s.unlockRectTicks = m_unlockRectTicks.load(std::memory_order_relaxed);
@@ -724,8 +758,129 @@ Stats Capture::GetStats() const noexcept {
     return s;
 }
 
-void Capture::Shutdown() noexcept {
-    // Caller must be the device-owning thread. Stop accepting new tasks first.
+bool Capture::Drain(DWORD timeoutMs) noexcept {
+    if (!m_initialized)
+        return true;
+
+    // Drain runs on the same thread as OnPresent, so no new GPU work can be
+    // submitted concurrently. Finish issuing the remaining stripes of each
+    // accepted snapshot before polling the event queries.
+    m_draining = true;
+
+    for (UINT j = 0; j < kMaxJobs; ++j) {
+        FrameJob& job = m_jobs[j];
+        if (!job.active)
+            continue;
+
+        if (job.dropping.load(std::memory_order_acquire)) {
+            CancelUnissuedStripes(job);
+            continue;
+        }
+
+        for (UINT s = 0; s < m_config.stripes; ++s) {
+            if (job.stripes[s].issued)
+                continue;
+            if (!IssueStripe(job, s)) {
+                job.dropping.store(true, std::memory_order_release);
+                CancelUnissuedStripes(job);
+                break;
+            }
+        }
+    }
+
+    // Present normally polls without D3DGETDATA_FLUSH to avoid forcing work.
+    // Stop is different: explicitly flush each outstanding query once so the
+    // GPU can finish even though no more Present calls will arrive.
+    for (UINT j = 0; j < kMaxJobs; ++j) {
+        FrameJob& job = m_jobs[j];
+        if (!job.active)
+            continue;
+        for (UINT s = 0; s < m_config.stripes; ++s) {
+            Stripe& stripe = job.stripes[s];
+            if (stripe.issued && !stripe.done && !stripe.locked &&
+                !stripe.noFence && stripe.query) {
+                (void)stripe.query->GetData(nullptr, 0, D3DGETDATA_FLUSH);
+            }
+        }
+    }
+
+    const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(timeoutMs);
+    for (;;) {
+        PollQueriesAndCopies();
+        RetireJobs();
+
+        bool allDrained = true;
+        for (UINT j = 0; j < kMaxJobs && allDrained; ++j) {
+            FrameJob& job = m_jobs[j];
+            if (!job.active)
+                continue;
+
+            // A failed Issue() has no completion fence. It is already a dropped
+            // frame, and no CPU worker owns its pixels. Mark only that stripe as
+            // abandoned; the job remains quarantined until Shutdown releases it.
+            for (UINT s = 0; s < m_config.stripes; ++s) {
+                Stripe& stripe = job.stripes[s];
+                if (stripe.noFence && !stripe.done) {
+                    stripe.done = true;
+                    ++job.doneCount;
+                }
+            }
+
+            bool anyLocked = false;
+            for (UINT s = 0; s < m_config.stripes; ++s)
+                anyLocked = anyLocked || job.stripes[s].locked;
+
+            if (job.poisoned ||
+                job.issuedCount != m_config.stripes ||
+                job.doneCount != m_config.stripes || anyLocked ||
+                !job.submitted.load(std::memory_order_acquire)) {
+                allDrained = false;
+            }
+        }
+
+        if (allDrained)
+            return true;
+
+        if (GetTickCount64() >= deadline)
+            break;
+
+        Sleep(1);
+    }
+
+    // The GPU/driver did not signal every fence within the bounded stop window.
+    // Drop the unfinished snapshots rather than hang the game indefinitely.
+    // Already-queued CPU copy tasks are still drained by WorkerLoop before it
+    // exits; ReleaseResources() runs only after that worker has joined.
+    for (UINT j = 0; j < kMaxJobs; ++j) {
+        FrameJob& job = m_jobs[j];
+        if (!job.active)
+            continue;
+
+        job.dropping.store(true, std::memory_order_release);
+        // RetireJobs cannot count timed-out jobs because they remain quarantined
+        // until ReleaseResources(); account for each one exactly once here.
+        m_framesDropped.fetch_add(1, std::memory_order_relaxed);
+        job.poisoned = true;
+        CancelUnissuedStripes(job);
+        for (UINT s = 0; s < m_config.stripes; ++s) {
+            Stripe& stripe = job.stripes[s];
+            if (!stripe.locked && !stripe.done) {
+                stripe.done = true;
+                ++job.doneCount;
+            }
+        }
+        // Publish the dropped serial so later frames are not blocked behind it.
+        job.readySerial.store(job.serial, std::memory_order_release);
+    }
+    if (m_wakeEvent)
+        SetEvent(m_wakeEvent);
+    return false;
+}
+
+bool Capture::Shutdown(DWORD drainTimeoutMs) noexcept {
+    // Caller must be the device-owning thread. Complete queued work before
+    // stopping the worker or releasing resources it may still be reading.
+    const bool drained = Drain(drainTimeoutMs);
     if (m_workerThread) {
         m_stopWorker.store(true, std::memory_order_release);
         if (m_wakeEvent)
@@ -748,11 +903,14 @@ void Capture::Shutdown() noexcept {
     }
 
     m_submit = nullptr;
+    m_submitSwap = nullptr;
     m_user = nullptr;
     m_initialized = false;
+    m_draining = false;
     m_queueHead.store(0, std::memory_order_relaxed);
     m_queueTail.store(0, std::memory_order_relaxed);
     m_stopWorker.store(false, std::memory_order_relaxed);
+    return drained;
 }
 
 } // namespace tsdc
