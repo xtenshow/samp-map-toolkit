@@ -1,4 +1,4 @@
-name: Build Tensho Recorder v3.1 (Win32)
+name: Build VANTA Screen Recorder (Win32)
 on:
   push:
     branches: [samp-recorder-build]
@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   build:
-    name: Compile Tensho in-game ASI and package
+    name: Compile VANTA Screen Recorder ASI and package
     runs-on: windows-2022
     timeout-minutes: 30
     steps:
@@ -61,13 +61,13 @@ jobs:
           Copy-Item -LiteralPath 'recorder/README_FA.md' -Destination 'recorder/package/README_FA.md' -Force
           Copy-Item -LiteralPath 'recorder/LICENSE' -Destination 'recorder/package/MinHook-LICENSE.txt' -Force
           New-Item -ItemType Directory -Path 'recorder/dist' -Force | Out-Null
-          Compress-Archive -Path 'recorder/package/*' -DestinationPath 'recorder/dist/SA-MP-Recorder-v3.1-Tensho-Win32.zip' -Force
+          Compress-Archive -Path 'recorder/package/*' -DestinationPath 'recorder/dist/VANTA-Screen-Recorder-v1.0-Win32.zip' -Force
           Get-ChildItem -Path 'recorder/package' -Recurse | Format-Table FullName, Length
 
       - name: Upload installable package
         uses: actions/upload-artifact@v4
         with:
-          name: SA-MP-Recorder-v3.1-Tensho-Win32
-          path: recorder/dist/SA-MP-Recorder-v3.1-Tensho-Win32.zip
+          name: VANTA-Screen-Recorder-v1.0-Win32
+          path: recorder/dist/VANTA-Screen-Recorder-v1.0-Win32.zip
           if-no-files-found: error
           retention-days: 30

@@ -2,6 +2,8 @@ local ffi = require 'ffi'
 local imgui = require 'mimgui'
 local inicfg = require 'inicfg'
 local encoding = require 'encoding'
+
+-- The visible UI uses ASCII-only labels to avoid codepage/font corruption.
 encoding.default = 'CP1252'
 local u8 = encoding.UTF8
 
@@ -22,19 +24,13 @@ long long __cdecl Recorder_GetElapsedMs(void);
 void __cdecl Recorder_GetLastError(char* output, int length);
 ]]
 
--- Browser launch is optional. The channel URL is also shown in chat if ShellExecute is unavailable.
-pcall(ffi.cdef, [[
-void* __stdcall ShellExecuteA(void* hwnd, const char* operation, const char* file,
-                              const char* parameters, const char* directory, int showCmd);
-]])
-local shell32
-pcall(function() shell32 = ffi.load('Shell32') end)
-
 local defaults = {
     video = { resolution = 2, fps = 3, bitrate = 5000, audio = true, tsdc = false }
 }
 local config = inicfg.load(defaults, 'SA-MP-Recorder') or defaults
+
 local menuOpen = imgui.new.bool(false)
+local menuOpenedAt = 0
 local resolution = imgui.new.int(math.max(0, math.min(3, config.video.resolution or 2)))
 local fpsIndex = imgui.new.int(math.max(0, math.min(4, config.video.fps or 3)))
 local bitrate = imgui.new.int(math.max(300, math.min(12000, config.video.bitrate or 5000)))
@@ -42,12 +38,13 @@ local audioEnabled = imgui.new.bool(config.video.audio ~= false)
 local useTsdc = imgui.new.bool(config.video.tsdc == true)
 
 local resolutionNames = ffi.new('const char*[4]', {
-    u8'640 × 360', u8'854 × 480', u8'1280 × 720', u8'1920 × 1080'
+    u8'640 x 360', u8'854 x 480', u8'1280 x 720', u8'1920 x 1080'
 })
 local fpsNames = ffi.new('const char*[5]', { '15 FPS', '20 FPS', '24 FPS', '30 FPS', '60 FPS' })
 local widths = { 640, 854, 1280, 1920 }
 local heights = { 360, 480, 720, 1080 }
 local fpsValues = { 15, 20, 24, 30, 60 }
+
 local recorder, loadError
 
 local function color(r, g, b, a)
@@ -56,7 +53,7 @@ end
 
 local function applyTheme()
     local style = imgui.GetStyle()
-    style.WindowRounding = 12
+    style.WindowRounding = 13
     style.ChildRounding = 10
     style.FrameRounding = 7
     style.PopupRounding = 8
@@ -65,37 +62,38 @@ local function applyTheme()
     style.WindowBorderSize = 1
     style.ChildBorderSize = 1
     style.FrameBorderSize = 0
-    style.WindowPadding = imgui.ImVec2(17, 15)
+    style.WindowPadding = imgui.ImVec2(18, 16)
     style.FramePadding = imgui.ImVec2(10, 8)
     style.ItemSpacing = imgui.ImVec2(8, 9)
     style.ItemInnerSpacing = imgui.ImVec2(7, 6)
 
     local c = style.Colors
-    c[imgui.Col.Text] = color(0.94, 0.92, 0.93)
-    c[imgui.Col.TextDisabled] = color(0.55, 0.51, 0.54)
-    c[imgui.Col.WindowBg] = color(0.055, 0.052, 0.063, 0.98)
-    c[imgui.Col.ChildBg] = color(0.085, 0.068, 0.078, 1.0)
-    c[imgui.Col.PopupBg] = color(0.075, 0.060, 0.070, 0.98)
-    c[imgui.Col.Border] = color(0.31, 0.12, 0.16, 0.72)
-    c[imgui.Col.FrameBg] = color(0.15, 0.09, 0.105, 1.0)
-    c[imgui.Col.FrameBgHovered] = color(0.28, 0.105, 0.135, 1.0)
-    c[imgui.Col.FrameBgActive] = color(0.36, 0.115, 0.15, 1.0)
-    c[imgui.Col.TitleBg] = color(0.075, 0.050, 0.062, 1.0)
-    c[imgui.Col.TitleBgActive] = color(0.16, 0.055, 0.080, 1.0)
-    c[imgui.Col.ScrollbarBg] = color(0.045, 0.04, 0.05, 0.5)
-    c[imgui.Col.ScrollbarGrab] = color(0.36, 0.12, 0.17, 0.8)
-    c[imgui.Col.ScrollbarGrabHovered] = color(0.56, 0.15, 0.22, 1.0)
+    c[imgui.Col.Text] = color(0.95, 0.92, 0.93)
+    c[imgui.Col.TextDisabled] = color(0.57, 0.52, 0.55)
+    c[imgui.Col.WindowBg] = color(0.050, 0.047, 0.056, 0.99)
+    c[imgui.Col.ChildBg] = color(0.082, 0.064, 0.073, 1.0)
+    c[imgui.Col.PopupBg] = color(0.073, 0.058, 0.067, 0.99)
+    c[imgui.Col.Border] = color(0.34, 0.105, 0.15, 0.78)
+    c[imgui.Col.FrameBg] = color(0.145, 0.083, 0.101, 1.0)
+    c[imgui.Col.FrameBgHovered] = color(0.26, 0.095, 0.126, 1.0)
+    c[imgui.Col.FrameBgActive] = color(0.34, 0.105, 0.145, 1.0)
+    c[imgui.Col.TitleBg] = color(0.065, 0.044, 0.055, 1.0)
+    c[imgui.Col.TitleBgActive] = color(0.15, 0.048, 0.073, 1.0)
+    c[imgui.Col.ScrollbarBg] = color(0.04, 0.035, 0.045, 0.5)
+    c[imgui.Col.ScrollbarGrab] = color(0.36, 0.105, 0.16, 0.85)
+    c[imgui.Col.ScrollbarGrabHovered] = color(0.56, 0.14, 0.21, 1.0)
     c[imgui.Col.CheckMark] = color(1.0, 0.30, 0.39)
     c[imgui.Col.SliderGrab] = color(0.83, 0.17, 0.27)
     c[imgui.Col.SliderGrabActive] = color(1.0, 0.30, 0.39)
-    c[imgui.Col.Button] = color(0.37, 0.075, 0.12, 1.0)
-    c[imgui.Col.ButtonHovered] = color(0.57, 0.10, 0.17, 1.0)
-    c[imgui.Col.ButtonActive] = color(0.72, 0.14, 0.22, 1.0)
-    c[imgui.Col.Header] = color(0.34, 0.075, 0.12, 0.9)
-    c[imgui.Col.HeaderHovered] = color(0.52, 0.10, 0.16, 1.0)
-    c[imgui.Col.HeaderActive] = color(0.62, 0.12, 0.19, 1.0)
-    c[imgui.Col.Separator] = color(0.32, 0.12, 0.16, 0.75)
-    c[imgui.Col.SeparatorHovered] = color(0.75, 0.20, 0.28, 1.0)
+    c[imgui.Col.Button] = color(0.39, 0.067, 0.12, 1.0)
+    c[imgui.Col.ButtonHovered] = color(0.59, 0.10, 0.17, 1.0)
+    c[imgui.Col.ButtonActive] = color(0.73, 0.13, 0.21, 1.0)
+    c[imgui.Col.Header] = color(0.34, 0.07, 0.12, 0.92)
+    c[imgui.Col.HeaderHovered] = color(0.52, 0.09, 0.16, 1.0)
+    c[imgui.Col.HeaderActive] = color(0.62, 0.11, 0.19, 1.0)
+    c[imgui.Col.Separator] = color(0.32, 0.10, 0.15, 0.78)
+    c[imgui.Col.SeparatorHovered] = color(0.75, 0.18, 0.27, 1.0)
+    c[imgui.Col.PlotHistogram] = color(0.82, 0.13, 0.22, 1.0)
 end
 
 imgui.OnInitialize(function()
@@ -135,32 +133,20 @@ end
 
 local function chat(message)
     if isSampAvailable() then
-        sampAddChatMessage('{E94B5B}[TENSHO] {FFFFFF}' .. tostring(message), -1)
+        sampAddChatMessage('{EA4054}[VANTA] {FFFFFF}' .. tostring(message), -1)
     end
 end
 
 local function formatTime(milliseconds)
     local seconds = math.floor(tonumber(milliseconds) / 1000)
-    return string.format('%02d:%02d:%02d', math.floor(seconds / 3600), math.floor(seconds / 60) % 60, seconds % 60)
-end
-
-local function openChannel()
-    local opened = false
-    if shell32 then
-        local ok = pcall(function()
-            shell32.ShellExecuteA(nil, 'open', 'https://t.me/TenshoRecords', nil, nil, 1)
-        end)
-        opened = ok
-    end
-    if not opened then
-        chat('Tensho Records: t.me/TenshoRecords')
-    end
+    return string.format('%02d:%02d:%02d',
+        math.floor(seconds / 3600), math.floor(seconds / 60) % 60, seconds % 60)
 end
 
 local function redButton(label, size)
-    imgui.PushStyleColor(imgui.Col.Button, color(0.62, 0.075, 0.14, 1.0))
+    imgui.PushStyleColor(imgui.Col.Button, color(0.61, 0.065, 0.14, 1.0))
     imgui.PushStyleColor(imgui.Col.ButtonHovered, color(0.79, 0.10, 0.19, 1.0))
-    imgui.PushStyleColor(imgui.Col.ButtonActive, color(0.90, 0.14, 0.24, 1.0))
+    imgui.PushStyleColor(imgui.Col.ButtonActive, color(0.91, 0.14, 0.24, 1.0))
     local clicked = imgui.Button(label, size)
     imgui.PopStyleColor(3)
     return clicked
@@ -169,58 +155,76 @@ end
 imgui.OnFrame(
     function() return menuOpen[0] end,
     function()
-        local pulse = (math.sin(os.clock() * 2.4) + 1.0) * 0.5
+        local now = os.clock()
+        local pulse = (math.sin(now * 2.15) + 1.0) * 0.5
         local ready = recorder and recorder.Recorder_IsReady() ~= 0
         local recording = recorder and recorder.Recorder_IsRecording() ~= 0
         local paused = recorder and recorder.Recorder_IsPaused() ~= 0
-        local accent = color(0.83 + pulse * 0.14, 0.13 + pulse * 0.08, 0.22 + pulse * 0.08)
 
-        imgui.SetNextWindowSize(imgui.ImVec2(420, 530), imgui.Cond.FirstUseEver)
-        local io = imgui.GetIO()
-        imgui.SetNextWindowPos(imgui.ImVec2(io.DisplaySize.x * 0.5, io.DisplaySize.y * 0.5),
-            imgui.Cond.FirstUseEver, imgui.ImVec2(0.5, 0.5))
-        imgui.Begin(u8'TENSHO RECORDER  |  IN-GAME STUDIO', menuOpen)
+        -- One-shot open animation: a short fade and upward slide, then normal draggable UI.
+        local animT = math.min(1.0, math.max(0.0, (now - menuOpenedAt) / 0.26))
+        local eased = 1.0 - math.pow(1.0 - animT, 3.0)
+        local style = imgui.GetStyle()
+        local previousAlpha = style.Alpha
+        style.Alpha = previousAlpha * eased
 
-        -- Minimal text-only brand header (no external image assets).
-        imgui.BeginGroup()
-        imgui.TextColored(accent, u8'TENSHO RECORDER')
-        imgui.TextDisabled(u8'Capture your moments. Stay in-game.')
-        if ready then
-            imgui.TextColored(color(0.35, 0.82, 0.52), u8'●  CAPTURE ENGINE ONLINE')
-        else
-            imgui.TextColored(color(0.95, 0.60, 0.25), u8'●  INITIALIZING GAME HOOK')
+        imgui.SetNextWindowSize(imgui.ImVec2(420, 565), imgui.Cond.FirstUseEver)
+        if animT < 1.0 then
+            local io = imgui.GetIO()
+            local yOffset = (1.0 - eased) * 20.0
+            imgui.SetNextWindowPos(
+                imgui.ImVec2(io.DisplaySize.x * 0.5, io.DisplaySize.y * 0.5 + yOffset),
+                imgui.Cond.Always, imgui.ImVec2(0.5, 0.5))
         end
-        imgui.EndGroup()
+
+        imgui.Begin(u8'VANTA Screen Recorder', menuOpen)
+
+        -- Brand header with a softly breathing red accent.
+        local accent = color(0.87 + pulse * 0.10, 0.16 + pulse * 0.055, 0.25 + pulse * 0.06)
+        imgui.TextColored(accent, u8'VANTA')
+        imgui.SameLine()
+        imgui.Text(u8'S C R E E N   R E C O R D E R')
+        imgui.TextDisabled(u8'IN-GAME SCREEN RECORDER')
+        if ready then
+            imgui.TextColored(color(0.37, 0.84, 0.57), u8'ONLINE  /  READY')
+        else
+            imgui.TextColored(color(0.96, 0.61, 0.29), u8'WAITING FOR GAME HOOK')
+        end
+
+        -- Animated accent strip (pure UI; no capture or worker-thread work).
+        imgui.PushStyleColor(imgui.Col.PlotHistogram, accent)
+        imgui.ProgressBar(0.18 + pulse * 0.24, imgui.ImVec2(-1, 3), '')
+        imgui.PopStyleColor()
 
         imgui.Spacing()
         imgui.Separator()
         imgui.Spacing()
 
         if recording then
-            imgui.BeginChild('##recording_status', imgui.ImVec2(0, 104), true)
-            local dotAlpha = 0.45 + pulse * 0.55
-            imgui.TextColored(color(1.0, 0.20, 0.28, dotAlpha), u8'●')
+            imgui.BeginChild('##recording_status', imgui.ImVec2(0, 105), true)
+            local recAlpha = 0.48 + pulse * 0.52
+            imgui.TextColored(color(1.0, 0.22, 0.30, recAlpha), u8'REC')
             imgui.SameLine()
-            imgui.TextColored(color(1.0, 0.32, 0.39), paused and u8'RECORDING PAUSED' or u8'RECORDING LIVE')
+            imgui.TextColored(color(1.0, 0.38, 0.45), paused and u8'PAUSED' or u8'RECORDING')
             imgui.SameLine()
-            imgui.TextDisabled(u8'  •  MP4')
+            imgui.TextDisabled(u8'M P 4')
             imgui.Text(formatTime(recorder.Recorder_GetElapsedMs()))
             imgui.TextDisabled(u8'Frames written: ' .. tostring(recorder.Recorder_GetWritten()) ..
-                u8'     Dropped: ' .. tostring(recorder.Recorder_GetDropped()))
+                u8'      Dropped: ' .. tostring(recorder.Recorder_GetDropped()))
             imgui.EndChild()
 
             imgui.Spacing()
             local half = (imgui.GetContentRegionAvail().x - 8) * 0.5
-            if imgui.Button(paused and u8'▶  RESUME' or u8'Ⅱ  PAUSE', imgui.ImVec2(half, 38)) then
+            if imgui.Button(paused and u8'RESUME' or u8'PAUSE', imgui.ImVec2(half, 38)) then
                 recorder.Recorder_Pause(paused and 0 or 1)
             end
             imgui.SameLine()
-            if redButton(u8'■  SAVE & STOP', imgui.ImVec2(half, 38)) then
+            if redButton(u8'SAVE & STOP', imgui.ImVec2(half, 38)) then
                 recorder.Recorder_Stop()
-                chat('Stop requested. Finalizing your MP4…')
+                chat('Stop requested. Finalizing your MP4...')
             end
         else
-            imgui.TextColored(color(0.90, 0.36, 0.43), u8'RECORDING SETTINGS')
+            imgui.TextColored(color(0.92, 0.38, 0.46), u8'RECORDING SETTINGS')
             imgui.Combo(u8'Recording resolution', resolution, resolutionNames, 4)
             imgui.Combo(u8'Frame rate', fpsIndex, fpsNames, 5)
             imgui.SliderInt(u8'Video bitrate', bitrate, 300, 12000, u8'%d Kbps')
@@ -228,11 +232,11 @@ imgui.OnFrame(
 
             if imgui.CollapsingHeader(u8'Advanced capture options') then
                 imgui.Checkbox(u8'Experimental TSDC capture', useTsdc)
-                imgui.TextWrapped(u8'Keep this disabled for the default asynchronous ring-buffer path. TSDC is experimental and may behave differently across GPU drivers.')
+                imgui.TextWrapped(u8'TSDC is experimental. The default asynchronous ring-buffer path is recommended for normal recording.')
             end
 
             imgui.Spacing()
-            if redButton(u8'●  START RECORDING', imgui.ImVec2(-1, 42)) then
+            if redButton(u8'S T A R T   R E C O R D I N G', imgui.ImVec2(-1, 42)) then
                 saveConfig()
                 if not recorder then loadCore() end
                 ready = recorder and recorder.Recorder_IsReady() ~= 0
@@ -248,7 +252,7 @@ imgui.OnFrame(
                         chat(lastError())
                     end
                 else
-                    chat('Capture engine is not ready yet. Please try again in a moment.')
+                    chat('The in-game screen recorder is not ready yet. Please try again.')
                 end
             end
         end
@@ -257,28 +261,25 @@ imgui.OnFrame(
         imgui.Separator()
         imgui.Spacing()
 
-        -- Telegram channel card
-        imgui.BeginChild('##tensho_channel', imgui.ImVec2(0, 78), true)
-        imgui.BeginGroup()
-        imgui.TextColored(color(0.94, 0.36, 0.43), u8'TENSHO RECORDS')
-        imgui.TextDisabled(u8'SAMP clips  •  edits  •  projects')
+        -- Text-only channel identity card. Deliberately non-clickable and image-free.
+        imgui.BeginChild('##channel_card', imgui.ImVec2(0, 69), true)
+        imgui.TextColored(color(0.94, 0.35 + pulse * 0.04, 0.43 + pulse * 0.03), u8'TENSHORECORDS')
         imgui.Text(u8'@TenshoRecords')
-        imgui.EndGroup()
         imgui.SameLine()
-        if redButton(u8'OPEN TELEGRAM', imgui.ImVec2(122, 34)) then
-            openChannel()
-        end
+        imgui.TextDisabled(u8'  /  SAMP CLIPS & EDITS')
         imgui.EndChild()
 
         imgui.Spacing()
         if not ready then
-            imgui.TextWrapped(u8'The D3D9 capture hook is still initializing. The menu will become ready automatically.')
+            imgui.TextWrapped(u8'Taking a moment to initialize the in-game screen recorder. The menu will update automatically.')
         else
-            imgui.TextDisabled(u8'Clips are saved to GTA San Andreas\\Recordings')
+            imgui.TextDisabled(u8'Videos are saved to GTA San Andreas\\Recordings')
         end
-        imgui.TextDisabled(u8'Type /record to hide this panel  •  v3.1')
-        imgui.End()
+        imgui.TextDisabled(u8'A project by Arya  |  VANTA 1.0')
+        imgui.TextDisabled(u8'T y p e  / r e c o r d  t o  h i d e')
 
+        imgui.End()
+        style.Alpha = previousAlpha
     end
 )
 
@@ -286,10 +287,16 @@ function main()
     repeat wait(100) until isSampAvailable()
     loadCore()
     sampRegisterChatCommand('record', function()
-        menuOpen[0] = not menuOpen[0]
+        if not menuOpen[0] then
+            menuOpenedAt = os.clock()
+            menuOpen[0] = true
+        else
+            menuOpen[0] = false
+        end
     end)
-    chat('In-game screen recorder by Tensho is ready.')
-    chat('Type /record to open the recording studio.')
+    chat('VANTA Screen Recorder is ready.')
+    chat('Type /record to open the menu.')
+    chat('A project by Arya.')
     while true do
         wait(1000)
         if not recorder then loadCore() end
