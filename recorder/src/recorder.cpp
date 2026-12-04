@@ -597,8 +597,7 @@ static float ReadAudioValue(const BYTE* frame, UINT channel) {
         return std::max(-1.0f, std::min(1.0f, value));
     }
     if (g_audioFormat.bits == 16) {
-        int16_t value = 0; memcpy(&value, sample, sizeof(value));
-        return static_cast<float>(value) / 32768.0f;
+        int16_t value = 0; memcpy(&value, sample, sizeof(value));        return static_cast<float>(value) / 32768.0f;
     }
     if (g_audioFormat.bits == 24) {
         int32_t value = static_cast<int32_t>(sample[0]) |
@@ -998,3 +997,54 @@ extern "C" __declspec(dllexport) unsigned int __cdecl Recorder_GetDropped() {
     return total;
 }
 extern "C" __declspec(dllexport) void __cdecl Recorder_SetUseTSDC(int enable) {
+    // Takes effect at the next Recorder_Start (never switches mid-recording).
+    if (!g_recording.load()) g_useTSDC.store(enable != 0);
+}
+extern "C" __declspec(dllexport) int __cdecl Recorder_IsTSDC() {
+    return g_tsdcActive.load() ? 1 : 0;
+}
+extern "C" __declspec(dllexport) unsigned int __cdecl Recorder_GetTSDCMaxPresentUs() {
+    if (g_tsdcActive.load())
+        return TicksToMicroseconds(g_tsdcCapture.GetStats().maxPresentWorkTicks);
+    return g_tsdcLastMaxPresentUs.load();
+}
+extern "C" __declspec(dllexport) unsigned int __cdecl Recorder_GetTSDCReadbackAvgUs() {
+    if (g_tsdcActive.load()) {
+        const tsdc::Stats stats = g_tsdcCapture.GetStats();
+        const std::uint64_t averageTicks = stats.stripesIssued
+            ? stats.readbackCallTicks / stats.stripesIssued : 0;
+        return TicksToMicroseconds(averageTicks);
+    }
+    return g_tsdcLastReadbackAvgUs.load();
+}
+extern "C" __declspec(dllexport) unsigned int __cdecl Recorder_GetWritten() { return g_writtenFrames.load(); }
+extern "C" __declspec(dllexport) long long __cdecl Recorder_GetElapsedMs() {
+    if (!g_recording.load()) return 0;
+    std::lock_guard<std::mutex> lock(g_pauseMutex);
+    const LONGLONG absolute = g_paused.load() ? g_pauseStartHns : QpcHns();
+    const LONGLONG time = absolute - g_startQpcHns - g_pauseAccumHns;
+    return time > 0 ? time / 10000 : 0;
+}
+extern "C" __declspec(dllexport) void __cdecl Recorder_GetLastError(char* output, int length) {
+    if (!output || length <= 0) return;
+    const std::string value = GetError();
+    strncpy_s(output, static_cast<size_t>(length), value.c_str(), _TRUNCATE);
+}
+
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        g_module = instance;
+        g_gameDirectory = ModuleDirectory();
+        DisableThreadLibraryCalls(instance);
+        HANDLE thread = CreateThread(nullptr, 0, InitializeD3DHook, nullptr, 0, nullptr);
+        if (thread) CloseHandle(thread);
+    } else if (reason == DLL_PROCESS_DETACH) {
+        g_recording = false;
+        g_audioStop = true;
+        if (g_hookReady.load()) {
+            MH_DisableHook(MH_ALL_HOOKS);
+            MH_Uninitialize();
+        }
+    }
+    return TRUE;
+}
